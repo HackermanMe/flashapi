@@ -801,6 +801,7 @@ The access level, the tenant and the owner of a model are enforced on every gene
 - An update never moves a record to another tenant or owner, except by an `admin`.
 - A relation cannot point to a record outside the user's scope (400).
 - The dashboard metrics are for the `admin` role when an `auth_backend` is set.
-- WebSocket connections are accepted from the same origin only. List other sites in `websocket_origins`. Events of a protected model go only to connections your backend can authenticate.
+- WebSocket connections are accepted from the same origin only. List other sites in `trusted_origins`. Events of a protected model go only to connections your backend can authenticate.
+- A write that carries cookies and no `Authorization` header is refused if it comes from another origin (CSRF). List your front-end in `trusted_origins` if it lives elsewhere, or if a proxy changes the `Host` header.
 - Bulk requests are limited to 1000 items.
 - Behind a proxy, configure it to set the client address: `X-Forwarded-For` is not read by the rate limiter.

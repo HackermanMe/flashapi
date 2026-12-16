@@ -254,3 +254,32 @@ def test_a_deleted_record_is_gone_with_sqlalchemy(tmp_path):
     assert client.put("/api/cards/1", json={"label": "b"}).status_code == 404
     assert client.post("/api/cards/1/restore").status_code == 204
     assert client.get("/api/cards/1").status_code == 200
+
+
+class CookieAuth(Auth):
+    def authenticate(self, request):
+        cookie = request.headers.get("cookie", "")
+        return cookie.removeprefix("session=") if cookie.startswith("session=") else None
+
+
+@pytest.mark.parametrize("framework", ["fastapi", "flask"])
+def test_another_site_cannot_write_with_the_cookie_of_a_user(framework, tmp_path):
+    models = [Model(School, **RULES)]
+    database = str(tmp_path / "f.db")
+    if framework == "flask":
+        app = Flask(__name__)
+        register_models(app, models, database=database, auth_backend=CookieAuth(),
+                        trusted_origins=["https://app.example"])
+        api = Client(app.test_client(use_cookies=False), True)
+    else:
+        app = FlashAPI(models, database=database, auth_backend=CookieAuth(),
+                       trusted_origins=["https://app.example"]).app
+        api = Client(TestClient(app), False)
+    cookie = {"cookie": "session=ann@acme"}
+    evil = {**cookie, "origin": "https://evil.example"}
+    assert api("post", "/api/schools", evil, {"name": "x"}).status == 403
+    assert api("post", "/api/schools/bulk", evil, [{"name": "x"}]).status == 403
+    assert api("get", "/api/schools", evil).status == 200  # reading stays with CORS
+    assert api("post", "/api/schools", cookie, {"name": "x"}).status == 201
+    trusted = {**cookie, "origin": "https://app.example"}
+    assert api("post", "/api/schools", trusted, {"name": "y"}).status == 201

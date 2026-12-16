@@ -39,7 +39,7 @@ def register_models(
     rate_limit: int | None = None,
     rate_window: int = 60,
     auth_backend=None,
-    websocket_origins: list[str] | None = None,
+    trusted_origins: list[str] | None = None,
 ) -> None:
     """Register models on an existing Flask app."""
     from flask import Blueprint
@@ -53,7 +53,7 @@ def register_models(
     blueprint = Blueprint("flashapi", __name__, url_prefix=base_path)
     all_schemas: list[ModelSchema] = []
     storages: dict[str, any] = {}
-    access = Access(auth_backend)
+    access = Access(auth_backend, trusted_origins)
     expandables: list = []
 
     # Audit
@@ -137,7 +137,7 @@ def register_models(
     _add_dashboard_routes(blueprint, metrics, webhook, access)
 
     # WebSocket
-    _add_websocket_route(app, base_path, auth_backend, websocket_origins)
+    _add_websocket_route(app, base_path, auth_backend, trusted_origins)
 
     # Rate limit middleware
     if rate_limiter:

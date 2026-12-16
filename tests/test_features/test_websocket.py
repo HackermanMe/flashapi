@@ -1,6 +1,7 @@
 """Tests for WebSocket real-time events."""
 
 import json
+import time
 import pytest
 from dataclasses import dataclass
 
@@ -170,6 +171,10 @@ class TestFastAPIWebSocket:
         hub = get_hub()
         with client.websocket_connect("/api/ws") as ws:
             ws.send_text(json.dumps({"action": "subscribe", "topic": "/topic/entities"}))
+            for _ in range(200):  # the server handles the message on its own thread
+                if hub._subscribers.get("/topic/entities"):
+                    break
+                time.sleep(0.01)
             assert len(hub._subscribers.get("/topic/entities", set())) == 1
             ws.send_text(json.dumps({"action": "unsubscribe", "topic": "/topic/entities"}))
 
