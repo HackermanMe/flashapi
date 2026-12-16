@@ -791,3 +791,16 @@ CORS(app, origins=["http://localhost:3000"])
 - [Customization](customization.md)
 - [Features (CRUD, pagination, export, audit, etc.)](features.md)
 - [Custom Logic](custom-logic.md)
+
+## Where the rules apply
+
+The access level, the tenant and the owner of a model are enforced on every generated route: single records, lists, export, bulk, nested routes, `?expand=`, history, restore and WebSocket events. Hidden and write-only fields are never returned, searched, filtered or sorted on, and never sent to webhooks.
+
+- A model with a `scope` needs an `auth_backend`: the application does not start without one.
+- A user with no tenant (or owner) id gets a 403 on a scoped model, unless their role is `admin`.
+- An update never moves a record to another tenant or owner, except by an `admin`.
+- A relation cannot point to a record outside the user's scope (400).
+- The dashboard metrics are for the `admin` role when an `auth_backend` is set.
+- WebSocket connections are accepted from the same origin only. List other sites in `websocket_origins`. Events of a protected model go only to connections your backend can authenticate.
+- Bulk requests are limited to 1000 items.
+- Behind a proxy, configure it to set the client address: `X-Forwarded-For` is not read by the rate limiter.

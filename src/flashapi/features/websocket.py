@@ -78,13 +78,15 @@ def get_hub() -> WebSocketHub:
     return _hub
 
 
-def broadcast_event(entity: str, event_type: str, data: dict | None = None) -> None:
+def broadcast_event(entity: str, event_type: str, data: dict | None = None, *, allow=None) -> None:
     """Broadcast an event to all subscribers. Called by adapters after CRUD ops.
 
     This is a no-op if no WebSocket connections are active (zero overhead).
     """
     hub = get_hub()
     subscribers = hub.get_subscribers(entity)
+    if allow is not None:
+        subscribers = {conn for conn in subscribers if allow(conn)}
     if not subscribers:
         return
 
@@ -101,10 +103,14 @@ def broadcast_event(entity: str, event_type: str, data: dict | None = None) -> N
         hub.remove_connection(conn)
 
 
-async def broadcast_event_async(entity: str, event_type: str, data: dict | None = None) -> None:
+async def broadcast_event_async(
+    entity: str, event_type: str, data: dict | None = None, *, allow=None,
+) -> None:
     """Async version of broadcast_event for FastAPI/async frameworks."""
     hub = get_hub()
     subscribers = hub.get_subscribers(entity)
+    if allow is not None:
+        subscribers = {conn for conn in subscribers if allow(conn)}
     if not subscribers:
         return
 

@@ -1,0 +1,105 @@
+"""The same access rules on the Django adapter."""
+
+import pytest
+
+django = pytest.importorskip("django")
+
+from django.conf import settings
+
+if not settings.configured:
+    settings.configure(
+        DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+        INSTALLED_APPS=[],
+        ROOT_URLCONF=__name__,
+        ALLOWED_HOSTS=["*"],
+        USE_TZ=True,
+    )
+    django.setup()
+
+from django.db import connection, models
+from django.test import Client
+from django.urls import include, path
+
+from flashapi import Model
+from flashapi.adapters.django import FlashAPIRateLimitMiddleware, generate_urls
+from flashapi.features.auth import AuthBackend
+from flashapi.features.health import get_health_check
+
+
+class Note(models.Model):
+    text = models.CharField(max_length=50)
+    tenant = models.CharField(max_length=50, blank=True)
+    deleted_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        app_label = "security"
+
+
+class Auth(AuthBackend):
+    def authenticate(self, request):
+        return request.headers.get("x-user")
+
+    def get_role(self, user):
+        return "admin" if user.startswith("root@") else "authenticated"
+
+    def get_tenant_id(self, user):
+        return user.split("@")[1] or None
+
+
+urlpatterns = [path("api/", include(generate_urls(
+    [Model(Note, access="authenticated", scope="tenant", tenant_field="tenant", soft_delete=True)],
+    auth_backend=Auth(),
+)))]
+get_health_check()._checks.pop("database", None)  # a global registry: keep it out of the other tests
+
+A = {"x-user": "ann@acme"}
+B = {"x-user": "bob@globex"}
+
+
+@pytest.fixture
+def api(request):
+    blocker = request.getfixturevalue("django_db_blocker") if request.config.pluginmanager.hasplugin("django") else None
+    if blocker:
+        blocker.unblock()
+    with connection.schema_editor() as editor:
+        editor.create_model(Note)
+    client = Client()
+    created = client.post("/api/notes/", {"text": "t"}, content_type="application/json", headers=A)
+    assert created.status_code == 201
+    yield client, created.json()["data"]["id"]
+    with connection.schema_editor() as editor:
+        editor.delete_model(Note)
+    if blocker:
+        blocker.restore()
+
+
+def test_update_cannot_move_a_record_to_another_tenant(api):
+    client, note = api
+    client.put(f"/api/notes/{note}/", {"tenant": "globex"}, content_type="application/json", headers=A)
+    client.put("/api/notes/bulk/", [{"id": note, "tenant": "globex"}], content_type="application/json", headers=A)
+    assert client.get(f"/api/notes/{note}/", headers=B).status_code == 404
+    assert client.get(f"/api/notes/{note}/", headers=A).status_code == 200
+
+
+def test_history_and_restore_stay_in_the_tenant(api):
+    client, note = api
+    assert client.get(f"/api/notes/{note}/history/", headers=B).status_code == 404
+    assert client.delete(f"/api/notes/{note}/", headers=A).status_code == 204
+    assert client.post(f"/api/notes/{note}/restore/", headers=B).status_code == 404
+    assert client.post(f"/api/notes/{note}/restore/", headers=A).status_code == 204
+
+
+def test_dashboard_and_bulk_limits(api):
+    client, _ = api
+    assert client.get("/api/dashboard/metrics.json").status_code == 401
+    assert client.get("/api/dashboard/metrics.json", headers=A).status_code == 403
+    many = [{"text": "x"}] * 1001
+    assert client.post("/api/notes/bulk/", many, content_type="application/json", headers=A).status_code == 400
+    assert client.get("/api/notes/", headers={"x-user": "eve@"}).status_code == 403
+
+
+def test_the_rate_limit_ignores_a_forged_address():
+    class Request:
+        META = {"HTTP_X_FORWARDED_FOR": "1.2.3.4", "REMOTE_ADDR": "10.0.0.1"}
+
+    assert FlashAPIRateLimitMiddleware(None)._get_client_ip(Request()) == "10.0.0.1"
