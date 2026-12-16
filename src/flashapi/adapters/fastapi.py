@@ -301,10 +301,12 @@ class FlashAPI:
 
         # Register database check if using SQLAlchemy
         if self._session_factory:
+            from sqlalchemy import text
+
             def check_database():
                 try:
                     session = self._session_factory()
-                    session.execute("SELECT 1")
+                    session.execute(text("SELECT 1"))
                     session.close()
                     return True
                 except Exception:

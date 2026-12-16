@@ -233,12 +233,12 @@ def _add_api_root_route(blueprint, schemas: list[ModelSchema], base_path: str, d
 
 
 def _add_rate_limit_middleware(app, rate_limiter) -> None:
-    from flask import jsonify, request
+    from flask import g, jsonify, request
 
     @app.before_request
     def _check_rate_limit():
         client_ip = request.remote_addr or "unknown"
-        allowed, _remaining, reset = rate_limiter.check(client_ip)
+        allowed, remaining, reset = rate_limiter.check(client_ip)
         if not allowed:
             response = jsonify({"error": "Rate limit exceeded", "status": 429, "retryAfter": reset})
             response.status_code = 429
@@ -246,15 +246,16 @@ def _add_rate_limit_middleware(app, rate_limiter) -> None:
             response.headers["X-RateLimit-Remaining"] = "0"
             response.headers["X-RateLimit-Reset"] = str(reset)
             return response
+        g.flash_rate = (remaining, reset)
         return None
 
     @app.after_request
     def _add_rate_limit_headers(response):
-        client_ip = request.remote_addr or "unknown"
-        _allowed, remaining, reset = rate_limiter.check(client_ip)
-        response.headers["X-RateLimit-Limit"] = str(rate_limiter.limit)
-        response.headers["X-RateLimit-Remaining"] = str(remaining)
-        response.headers["X-RateLimit-Reset"] = str(reset)
+        if "flash_rate" in g:  # a refused request already carries its headers
+            remaining, reset = g.flash_rate
+            response.headers["X-RateLimit-Limit"] = str(rate_limiter.limit)
+            response.headers["X-RateLimit-Remaining"] = str(remaining)
+            response.headers["X-RateLimit-Reset"] = str(reset)
         return response
 
 
@@ -815,10 +816,12 @@ def _add_health_routes(app, session_factory) -> None:
 
     # Register database check if using SQLAlchemy
     if session_factory:
+        from sqlalchemy import text
+
         def check_database():
             try:
                 session = session_factory()
-                session.execute("SELECT 1")
+                session.execute(text("SELECT 1"))
                 session.close()
                 return True
             except Exception:
