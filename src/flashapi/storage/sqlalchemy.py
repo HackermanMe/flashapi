@@ -73,7 +73,7 @@ class SQLAlchemyStorage(Storage):
         session = self._session_factory()
         try:
             instance = self._get_by_lookup(session, item_id, lookup_field)
-            if instance is None:
+            if instance is None or self._is_deleted(instance):
                 return None
             return self._to_dict(instance)
         finally:
@@ -98,7 +98,7 @@ class SQLAlchemyStorage(Storage):
         session = self._session_factory()
         try:
             instance = self._get_by_lookup(session, item_id, lookup_field)
-            if instance is None:
+            if instance is None or self._is_deleted(instance):
                 return None
             for key, value in self._coerce_values(data).items():
                 setattr(instance, key, value)
@@ -150,6 +150,9 @@ class SQLAlchemyStorage(Storage):
             raise
         finally:
             session.close()
+
+    def _is_deleted(self, instance) -> bool:
+        return self._has_deleted_at and getattr(instance, SOFT_DELETE_FIELD, None) is not None
 
     def _to_dict(self, instance) -> dict[str, Any]:
         data = {}

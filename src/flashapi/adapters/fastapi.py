@@ -7,6 +7,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, create_model
 
+from flashapi.core.access import MAX_BULK_ITEMS, Access, queryable_fields, same_origin
 from flashapi.core.relations import find_expandable_fields, resolve_relations
 from flashapi.core.response import create_error_response, create_item_response, create_list_response
 from flashapi.core.schema import FieldType, Model, ModelSchema
@@ -64,6 +65,20 @@ def _build_pydantic_model(schema: ModelSchema, *, all_optional: bool = False) ->
     return create_model(f"{schema.name}{suffix}", **fields)
 
 
+def _refused(status: int) -> JSONResponse:
+    message = {401: "Authentication required", 403: "Forbidden", 404: "Not found"}[status]
+    return JSONResponse(status_code=status, content=create_error_response(message, status))
+
+
+def _bad_reference() -> JSONResponse:
+    return JSONResponse(status_code=400, content=create_error_response("Unknown reference", 400))
+
+
+def _too_many() -> JSONResponse:
+    message = f"At most {MAX_BULK_ITEMS} items per request"
+    return JSONResponse(status_code=400, content=create_error_response(message, 400))
+
+
 class FlashAPI:
     """FastAPI adapter — generates a full CRUD API from models."""
 
@@ -81,6 +96,7 @@ class FlashAPI:
         rate_limit: int | None = None,
         rate_window: int = 60,
         auth_backend=None,
+        websocket_origins: list[str] | None = None,
     ) -> None:
         self._app = FastAPI(
             title="FlashAPI",
@@ -123,6 +139,8 @@ class FlashAPI:
 
         # Auth
         self._auth_backend = auth_backend
+        self._access = Access(auth_backend)
+        self._websocket_origins = websocket_origins
 
         for model_entry in models:
             self._prepare_model(model_entry)
@@ -170,6 +188,7 @@ class FlashAPI:
             self._auto_storage.ensure_table(schema, soft_delete=schema.soft_delete)
             storage = self._auto_storage
 
+        self._access.register(schema, storage)
         self._storages[schema.plural] = storage
         self._schemas.append(schema)
 
@@ -177,6 +196,7 @@ class FlashAPI:
         bp = self._base_path
         metrics = self._metrics
         webhook = self._webhook
+        access = self._access
 
         @self._app.get(f"{bp}/dashboard", tags=["Dashboard"], name="dashboard_html", include_in_schema=False)
         async def dashboard_html():
@@ -184,7 +204,10 @@ class FlashAPI:
             return HTMLResponse(content=DASHBOARD_HTML)
 
         @self._app.get(f"{bp}/dashboard/metrics.json", tags=["Dashboard"], name="dashboard_metrics")
-        async def dashboard_metrics():
+        async def dashboard_metrics(request: Request):
+            status = access.dashboard_status(request)
+            if status:
+                return _refused(status)
             return metrics.get_metrics(webhook)
 
     def _add_websocket_route(self) -> None:
@@ -195,6 +218,8 @@ class FlashAPI:
         from flashapi.features.websocket import get_hub
 
         bp = self._base_path
+        auth_backend = self._auth_backend
+        origins = self._websocket_origins
 
         class _FastAPIConnection:
             def __init__(self, ws: WebSocket) -> None:
@@ -211,9 +236,17 @@ class FlashAPI:
 
         @self._app.websocket(f"{bp}/ws")
         async def websocket_endpoint(websocket: WebSocket) -> None:
+            headers = websocket.headers
+            if not same_origin(headers.get("origin"), headers.get("host"), origins):
+                await websocket.close(code=1008)
+                return
             await websocket.accept()
             hub = get_hub()
             conn = _FastAPIConnection(websocket)
+            try:
+                conn.user = auth_backend.authenticate(websocket) if auth_backend else None
+            except Exception:
+                conn.user = None  # this backend cannot read a WebSocket: protected events stay private
             try:
                 while True:
                     text = await websocket.receive_text()
@@ -317,67 +350,33 @@ class FlashAPI:
                     parent_plural=parent_plural,
                     child_plural=relation.target_plural,
                     foreign_key=relation.foreign_key,
-                    parent_storage=self._storages.get(parent_plural),
                     child_storage=self._storages.get(relation.target_plural),
                     formatter=formatter,
                 )
 
     def _check_auth(self, request: Request, operation: str, schema: ModelSchema):
         """Returns (user, role, error_response). error_response is None if access granted."""
-        from flashapi.features.auth import check_access
-
-        if self._auth_backend is None:
-            return None, "admin", None
-
-        model_access = schema.access
-        if model_access is None or model_access == "public" or model_access is True:
-            if isinstance(model_access, dict):
-                op_access = model_access.get(operation, "public")
-                if op_access == "public":
-                    return None, "public", None
-            else:
-                return None, "public", None
-
-        user = self._auth_backend.authenticate(request)
-        if user is None:
-            if isinstance(model_access, dict):
-                op_access = model_access.get(operation, "authenticated")
-                if op_access == "public":
-                    return None, "public", None
-            return None, "public", JSONResponse(
-                status_code=401,
-                content=create_error_response("Authentication required", 401),
-            )
-
-        role = self._auth_backend.get_role(user)
-        if not check_access(role, model_access, operation):
-            return user, role, JSONResponse(
-                status_code=403,
-                content=create_error_response("Forbidden", 403),
-            )
-        return user, role, None
+        user, role, status = self._access.authorize(request, schema, operation)
+        return user, role, _refused(status) if status else None
 
     def _get_scope_filter(self, user, role: str, schema: ModelSchema):
-        """Returns the scope filter dict or None."""
-        from flashapi.features.auth import get_scope_filter
-        if self._auth_backend is None or user is None:
-            return None
-        return get_scope_filter(user, self._auth_backend, schema.scope, schema.tenant_field, schema.owner_field, role)
+        """The values a record must have for this user ({} for no restriction)."""
+        return self._access.scope(user, role, schema)
 
     def _get_performer(self, user) -> str:
         if self._auth_backend is None or user is None:
             return ""
         return self._auth_backend.get_user_identifier(user)
 
-    async def _broadcast(self, entity: str, action: str, data: dict | None = None) -> None:
+    async def _broadcast(self, schema: ModelSchema, action: str, record: dict) -> None:
         from flashapi.features.websocket import EVENT_MAP, broadcast_event_async
         event_type = EVENT_MAP.get(action)
         if event_type:
-            await broadcast_event_async(entity, event_type, data)
+            await broadcast_event_async(schema.name, event_type, **self._access.event(schema, action, record))
 
     def _create_routes(self, schema: ModelSchema) -> None:
         table = schema.plural
-        field_names = {f.name for f in schema.fields if not f.primary_key}
+        field_names = queryable_fields(schema)
         input_fields = writable_fields(schema)
         formatter = self._formatter
         storage = self._storages[table]
@@ -446,7 +445,7 @@ class FlashAPI:
             page_items, total = paginate(items, page, size)
 
             if expand:
-                page_items = self._expand_items(page_items, expand, expandable)
+                page_items = self._expand_items(request, page_items, expand, expandable)
 
             metrics.record("READ", tag)
             page_items = [filter_response(item, model_schema) for item in page_items]
@@ -485,7 +484,7 @@ class FlashAPI:
                 )
 
             if expand:
-                item = self._expand_items([item], expand, expandable)[0]
+                item = self._expand_items(request, [item], expand, expandable)[0]
 
             item = filter_response(item, model_schema)
 
@@ -501,17 +500,19 @@ class FlashAPI:
         bp = self._base_path
         audit = self._audit
         _schema = model_schema
+        access = self._access
 
         @self._app.get(f"{bp}/{table}/{{item_id}}/history", tags=[entity_name], name=f"{table}_history")
         async def route(request: Request, item_id: str):
-            if _schema:
-                _user, _role, err = self._check_auth(request, "read", _schema)
-                if err:
-                    return err
+            user, role, err = self._check_auth(request, "read", _schema)
+            if err:
+                return err
 
             if audit is None:
                 return JSONResponse(status_code=404, content=create_error_response("Audit not enabled", 404))
-            history = audit.get_history(entity_name, item_id)
+            history = access.history(user, role, _schema, item_id, audit)
+            if history is None:
+                return _refused(404)
             return {"data": history}
 
     def _add_create_route(self, table, input_fields, formatter, storage, tag, body_model, model_schema) -> None:
@@ -532,14 +533,16 @@ class FlashAPI:
             scope_filter = self._get_scope_filter(user, role, model_schema)
             if scope_filter:
                 data.update(scope_filter)
+            if not self._access.references_allowed(user, role, model_schema, data):
+                return _bad_reference()
 
             item = storage.create(table, data)
             metrics.record("CREATE", tag, str(item.get("id", "")))
             if audit and entity_audit:
                 audit.record("CREATE", tag, item.get("id", ""), performed_by=self._get_performer(user))
             if webhook:
-                webhook.dispatch("CREATE", tag, item.get("id", ""), item)
-            await self._broadcast(tag, "CREATE", item)
+                webhook.dispatch("CREATE", tag, item.get("id", ""), filter_response(item, model_schema))
+            await self._broadcast(model_schema, "CREATE", item)
             item = filter_response(item, model_schema)
             return create_item_response(item, formatter)
 
@@ -573,7 +576,10 @@ class FlashAPI:
                 )
 
             data = {k: v for k, v in body.model_dump(exclude_unset=True).items() if k in input_fields}
-            item = storage.update(table, lookup_id, data, lookup_field=lf)
+            data = self._access.writable_on_update(user, role, model_schema, data)
+            if not self._access.references_allowed(user, role, model_schema, data):
+                return _bad_reference()
+            item = storage.update(table, lookup_id, data, lookup_field=lf) if data else old_item
             if item is None:
                 return JSONResponse(
                     status_code=404,
@@ -581,10 +587,10 @@ class FlashAPI:
                 )
             metrics.record("UPDATE", tag, str(item_id))
             if audit and entity_audit:
-                audit.record("UPDATE", tag, item_id, performed_by=self._get_performer(user), old_data=old_item, new_data=item)
+                audit.record("UPDATE", tag, old_item.get("id", item_id), performed_by=self._get_performer(user), old_data=old_item, new_data=item)
             if webhook:
-                webhook.dispatch("UPDATE", tag, item_id, item)
-            await self._broadcast(tag, "UPDATE", item)
+                webhook.dispatch("UPDATE", tag, item_id, filter_response(item, model_schema))
+            await self._broadcast(model_schema, "UPDATE", item)
             item = filter_response(item, model_schema)
             return create_item_response(item, formatter)
 
@@ -631,10 +637,10 @@ class FlashAPI:
                 )
             metrics.record("DELETE", tag, str(item_id))
             if audit and schema_audit:
-                audit.record("DELETE", tag, item_id, performed_by=self._get_performer(user))
+                audit.record("DELETE", tag, existing.get("id", item_id), performed_by=self._get_performer(user))
             if webhook:
                 webhook.dispatch("DELETE", tag, item_id, {})
-            await self._broadcast(tag, "DELETE", {"id": str(item_id)})
+            await self._broadcast(_model_schema, "DELETE", existing)
             return None
 
     def _add_export_route(self, table, storage, tag, model_schema) -> None:
@@ -695,6 +701,8 @@ class FlashAPI:
                     status_code=400,
                     content=create_error_response("Request body must be a JSON array", 400),
                 )
+            if len(body) > MAX_BULK_ITEMS:
+                return _too_many()
 
             scope_filter = self._get_scope_filter(user, role, model_schema)
             succeeded = 0
@@ -705,6 +713,9 @@ class FlashAPI:
                     data = {k: v for k, v in item_data.items() if k in input_fields}
                     if scope_filter:
                         data.update(scope_filter)
+                    if not self._access.references_allowed(user, role, model_schema, data):
+                        failed += 1
+                        continue
                     item = storage.create(table, data)
                     item = filter_response(item, model_schema)
                     results.append(item)
@@ -732,6 +743,8 @@ class FlashAPI:
                     status_code=400,
                     content=create_error_response("Request body must be a JSON array", 400),
                 )
+            if len(body) > MAX_BULK_ITEMS:
+                return _too_many()
 
             scope_filter = self._get_scope_filter(user, role, model_schema)
             succeeded = 0
@@ -752,7 +765,11 @@ class FlashAPI:
                         failed += 1
                         continue
                     data = {k: v for k, v in item_data.items() if k in input_fields and k != lf}
-                    item = storage.update(table, lookup_id, data, lookup_field=lf)
+                    data = self._access.writable_on_update(user, role, model_schema, data)
+                    if not self._access.references_allowed(user, role, model_schema, data):
+                        failed += 1
+                        continue
+                    item = storage.update(table, lookup_id, data, lookup_field=lf) if data else existing
                     if item:
                         item = filter_response(item, model_schema)
                         results.append(item)
@@ -783,6 +800,8 @@ class FlashAPI:
                     status_code=400,
                     content=create_error_response("Request body must be a JSON array", 400),
                 )
+            if len(body) > MAX_BULK_ITEMS:
+                return _too_many()
 
             scope_filter = self._get_scope_filter(user, role, model_schema)
             succeeded = 0
@@ -813,15 +832,17 @@ class FlashAPI:
         bp = self._base_path
         lf = lookup_field
         _schema = model_schema
+        access = self._access
 
         @self._app.post(f"{bp}/{table}/{{item_id}}/restore", status_code=204, tags=[tag], name=f"{table}_restore")
         async def route(request: Request, item_id: str):
-            if _schema:
-                _user, _role, err = self._check_auth(request, "delete", _schema)
-                if err:
-                    return err
+            user, role, err = self._check_auth(request, "delete", _schema)
+            if err:
+                return err
 
             lookup_id = _parse_lookup_id(item_id, lf)
+            if access.may_restore(user, role, _schema, item_id, lf) is None:
+                return _refused(404)
             restored = storage.restore(table, lookup_id, lookup_field=lf)
             if not restored:
                 return JSONResponse(
@@ -830,8 +851,10 @@ class FlashAPI:
                 )
             return None
 
-    def _add_nested_list_route(self, parent_plural, child_plural, foreign_key, parent_storage, child_storage, formatter) -> None:
+    def _add_nested_list_route(self, parent_plural, child_plural, foreign_key, child_storage, formatter) -> None:
         bp = self._base_path
+        parent = self._access.schemas[parent_plural]
+        child = self._access.schemas[child_plural]
 
         @self._app.get(
             f"{bp}/{parent_plural}/{{parent_id}}/{child_plural}",
@@ -839,49 +862,49 @@ class FlashAPI:
             name=f"{parent_plural}_{child_plural}_nested",
         )
         async def route(
+            request: Request,
             parent_id: int,
             page: int = Query(0, ge=0),
             size: int = Query(20, ge=1, le=100),
             sort: str | None = None,
             search: str | None = None,
         ):
-            parent = parent_storage.get(parent_plural, parent_id)
-            if parent is None:
+            user, role, err = self._check_auth(request, "read", parent)
+            if err:
+                return err
+            if self._access.readable(user, role, parent, parent_id) is None:
                 return JSONResponse(
                     status_code=404,
                     content=create_error_response("Parent not found", 404),
                 )
+            user, role, err = self._check_auth(request, "list", child)
+            if err:
+                return err
 
-            all_items = child_storage.list_all(child_plural)
-            items = [i for i in all_items if i.get(foreign_key) == parent_id]
-
-            child_fields = {k for item in items for k in item if k != "id"}
-            if search:
-                items = apply_search(items, search, child_fields)
-            if sort:
-                items = apply_sorting(items, sort, child_fields)
+            scope = self._get_scope_filter(user, role, child)
+            items = [
+                i for i in child_storage.list_all(child_plural)
+                if i.get(foreign_key) == parent_id and all(i.get(k) == v for k, v in scope.items())
+            ]
+            fields = queryable_fields(child)
+            items = apply_sorting(apply_search(items, search, fields), sort, fields)
 
             page_items, total = paginate(items, page, size)
+            page_items = [filter_response(item, child) for item in page_items]
             return create_list_response(page_items, total, page, size, formatter)
 
-    def _expand_items(self, items, expand_param, expandable):
+    def _expand_items(self, request, items, expand_param, expandable):
         expand_fields = [f.strip() for f in expand_param.split(",")]
         expanded_items = []
 
         for item in items:
             item_copy = dict(item)
             for field_name in expand_fields:
-                if field_name in expandable:
-                    target_plural = expandable[field_name]
-                    target_storage = self._storages.get(target_plural)
-                    if target_storage is None:
-                        continue
-                    fk_field = f"{field_name}_id"
-                    fk_value = item_copy.get(fk_field)
-                    if fk_value is not None:
-                        related = target_storage.get(target_plural, fk_value)
-                        if related:
-                            item_copy[field_name] = related
+                fk_value = item_copy.get(f"{field_name}_id")
+                if field_name in expandable and fk_value is not None:
+                    related = self._access.related(request, expandable[field_name], fk_value)
+                    if related:
+                        item_copy[field_name] = related
             expanded_items.append(item_copy)
 
         return expanded_items

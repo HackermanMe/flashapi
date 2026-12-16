@@ -7,6 +7,13 @@ import io
 from typing import Any
 
 
+def _inert(value: Any) -> Any:
+    """A stored text starting like a formula must not run in the spreadsheet of whoever opens it."""
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + value
+    return value
+
+
 def export_csv(items: list[dict[str, Any]], fields: list[str]) -> bytes:
     output = io.BytesIO()
     output.write(b"\xef\xbb\xbf")  # UTF-8 BOM for Excel compatibility
@@ -14,7 +21,7 @@ def export_csv(items: list[dict[str, Any]], fields: list[str]) -> bytes:
     writer = csv.DictWriter(wrapper, fieldnames=fields, extrasaction="ignore", delimiter=";")
     writer.writeheader()
     for item in items:
-        writer.writerow({k: item.get(k, "") for k in fields})
+        writer.writerow({k: _inert(item.get(k, "")) for k in fields})
     wrapper.flush()
     wrapper.detach()
     return output.getvalue()
@@ -52,6 +59,8 @@ def export_xlsx(items: list[dict[str, Any]], fields: list[str]) -> bytes:
     for row_idx, item in enumerate(items, 2):
         for col_idx, field in enumerate(fields, 1):
             cell = ws.cell(row=row_idx, column=col_idx, value=item.get(field, ""))
+            if isinstance(cell.value, str):
+                cell.data_type = "s"  # text, even when it starts with "="
             cell.border = thin_border
             cell.alignment = Alignment(vertical="center")
 
