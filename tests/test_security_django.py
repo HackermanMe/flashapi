@@ -47,7 +47,7 @@ class Auth(AuthBackend):
 
 
 urlpatterns = [path("api/", include(generate_urls(
-    [Model(Note, access="authenticated", scope="tenant", tenant_field="tenant", soft_delete=True)],
+    [Model(Note, access="authenticated", scope="tenant", tenant_field="tenant", soft_delete=True, cache=True)],
     auth_backend=Auth(),
 )))]
 get_health_check()._checks.pop("database", None)  # a global registry: keep it out of the other tests
@@ -121,3 +121,14 @@ def test_bulk_writes_are_audited(api):
     client.delete("/api/notes/bulk/", [note], content_type="application/json", headers=A)
     history = client.get(f"/api/notes/{note}/history/", headers=A).json()["data"]
     assert [entry["action"] for entry in history][-2:] == ["UPDATE", "DELETE"]
+
+
+def test_reads_are_cached_until_a_write(api):
+    client, note = api
+    url = f"/api/notes/{note}/"
+    assert client.get(url, headers=A).json()["data"]["text"] == "t"
+    Note.objects.filter(pk=note).update(text="direct")
+    assert client.get(url, headers=A).json()["data"]["text"] == "t"
+    assert client.get(url, headers=B).status_code == 404
+    client.put(url, {"text": "u"}, content_type="application/json", headers=A)
+    assert client.get(url, headers=A).json()["data"]["text"] == "u"

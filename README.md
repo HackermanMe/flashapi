@@ -206,7 +206,10 @@ FlashAPI(
 # Client sends: Idempotency-Key: <uuid> header
 # Same key + same request → returns stored response (no duplicate created)
 
-# Enable cache layer (graceful fallback if Redis down)
+# Cache the GET responses of a model: off by default, emptied by every write made through the API
+FlashAPI(models=[Model(Product, cache=True, cache_ttl=300)])
+
+# The cache is in memory. Share it between instances with Redis (a Redis failure does not break requests)
 from flashapi.features.cache import CacheLayer, RedisCache, register_cache
 register_cache(CacheLayer(RedisCache(host='localhost')))
 ```

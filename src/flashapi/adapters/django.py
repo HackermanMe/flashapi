@@ -16,6 +16,7 @@ from flashapi.docs.openapi import generate_openapi_schema, get_swagger_html
 from flashapi.features import apply_filters, apply_search, apply_sorting, paginate
 from flashapi.features.health import get_health_check
 from flashapi.inspectors import inspect_model
+from flashapi.storage.cached import CachedStorage
 from flashapi.storage.orm import DjangoORMStorage
 
 if TYPE_CHECKING:
@@ -88,6 +89,8 @@ def generate_urls(
         validate_soft_delete(wrapper.model_class, wrapper.soft_delete)
 
         storage = DjangoORMStorage(wrapper.model_class)
+        schema.cache_ttl = wrapper.cache_ttl
+        storage = CachedStorage(storage, schema.cache_ttl)
         access.register(schema, storage)
         all_schemas.append(schema)
 
@@ -341,7 +344,7 @@ def _create_django_views(
                 fields_param = params.get("fields")  # Field selection: ?fields=id,name,price
 
                 only_deleted = deleted_param and supports_soft_delete
-                items = storage.list_all(_table, only_deleted=only_deleted)
+                items = storage.cached_list_all(_table, only_deleted=only_deleted)
 
                 scope_filter = _get_scope(user, role)
                 if scope_filter:
@@ -724,7 +727,7 @@ def _create_django_views(
                 if err:
                     return err
 
-                item = storage.get(_table, item_id, lookup_field=_lookup)
+                item = storage.cached_get(_table, item_id, lookup_field=_lookup)
                 if item is None:
                     return JsonResponse(create_error_response("Not found", 404), status=404)
 

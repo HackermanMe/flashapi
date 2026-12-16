@@ -19,6 +19,7 @@ from flashapi.features.export import CONTENT_TYPES, EXPORTERS
 from flashapi.features.health import get_health_check
 from flashapi.inspectors import inspect_model
 from flashapi.storage.auto import AutoStorage
+from flashapi.storage.cached import CachedStorage
 from flashapi.storage.sqlalchemy import SQLAlchemyStorage
 
 DEFAULT_BASE_PATH = "/api"
@@ -189,6 +190,8 @@ class FlashAPI:
             self._auto_storage.ensure_table(schema, soft_delete=schema.soft_delete)
             storage = self._auto_storage
 
+        schema.cache_ttl = wrapper.cache_ttl
+        storage = CachedStorage(storage, schema.cache_ttl)
         self._access.register(schema, storage)
         self._storages[schema.plural] = storage
         self._schemas.append(schema)
@@ -440,7 +443,7 @@ class FlashAPI:
                 return err
 
             only_deleted = deleted and supports_soft_delete
-            items = storage.list_all(table, only_deleted=only_deleted)
+            items = storage.cached_list_all(table, only_deleted=only_deleted)
 
             scope_filter = self._get_scope_filter(user, role, model_schema)
             if scope_filter:
@@ -479,7 +482,7 @@ class FlashAPI:
                 return err
 
             lookup_id = _parse_lookup_id(item_id, lf)
-            item = storage.get(table, lookup_id, lookup_field=lf)
+            item = storage.cached_get(table, lookup_id, lookup_field=lf)
             if item is None:
                 return JSONResponse(
                     status_code=404,

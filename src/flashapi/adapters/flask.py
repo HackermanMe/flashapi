@@ -18,6 +18,7 @@ from flashapi.features import apply_filters, apply_search, apply_sorting, pagina
 from flashapi.features.health import get_health_check
 from flashapi.inspectors import inspect_model
 from flashapi.storage.auto import AutoStorage
+from flashapi.storage.cached import CachedStorage
 from flashapi.storage.sqlalchemy import SQLAlchemyStorage
 
 if TYPE_CHECKING:
@@ -103,6 +104,8 @@ def register_models(
             auto_storage.ensure_table(schema, soft_delete=schema.soft_delete)
             storage = auto_storage
 
+        schema.cache_ttl = wrapper.cache_ttl
+        storage = CachedStorage(storage, schema.cache_ttl)
         access.register(schema, storage)
         storages[schema.plural] = storage
         all_schemas.append(schema)
@@ -442,7 +445,7 @@ def _create_flask_routes(
 
             deleted_param = request.args.get("deleted", "false").lower() == "true"
             only_deleted = deleted_param and supports_soft_delete
-            items = storage.list_all(_table, only_deleted=only_deleted)
+            items = storage.cached_list_all(_table, only_deleted=only_deleted)
 
             scope_filter = _get_scope(user, role)
             if scope_filter:
@@ -487,7 +490,7 @@ def _create_flask_routes(
             if err:
                 return err
 
-            item = storage.get(_table, item_id, lookup_field=_lf)
+            item = storage.cached_get(_table, item_id, lookup_field=_lf)
             if item is None:
                 return jsonify(create_error_response("Not found", 404)), 404
 
