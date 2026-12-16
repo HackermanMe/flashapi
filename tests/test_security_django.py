@@ -112,3 +112,12 @@ def test_another_site_cannot_write_with_the_cookie_of_a_user(api):
     assert client.delete(f"/api/notes/{note}/", headers=forged).status_code == 403
     own = {**A, "origin": "http://testserver", "host": "testserver"}
     assert client.delete(f"/api/notes/{note}/", headers=own).status_code == 204
+
+
+def test_bulk_writes_are_audited(api):
+    client, note = api
+    body = [{"id": note, "text": "u"}]
+    client.put("/api/notes/bulk/", body, content_type="application/json", headers=A)
+    client.delete("/api/notes/bulk/", [note], content_type="application/json", headers=A)
+    history = client.get(f"/api/notes/{note}/history/", headers=A).json()["data"]
+    assert [entry["action"] for entry in history][-2:] == ["UPDATE", "DELETE"]

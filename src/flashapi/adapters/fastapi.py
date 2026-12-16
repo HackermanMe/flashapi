@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, create_model
 
 from flashapi.core.access import MAX_BULK_ITEMS, Access, queryable_fields, same_origin
+from flashapi.core.effects import record_write
 from flashapi.core.relations import find_expandable_fields, resolve_relations
 from flashapi.core.response import create_error_response, create_item_response, create_list_response
 from flashapi.core.schema import FieldType, Model, ModelSchema
@@ -368,6 +369,12 @@ class FlashAPI:
             return ""
         return self._auth_backend.get_user_identifier(user)
 
+    def _record(self, schema: ModelSchema, action: str, record: dict, user, old: dict | None = None) -> None:
+        record_write(
+            schema, action, record, old=old, by=self._get_performer(user),
+            audit=self._audit, webhook=self._webhook, metrics=self._metrics,
+        )
+
     async def _broadcast(self, schema: ModelSchema, action: str, record: dict) -> None:
         from flashapi.features.websocket import EVENT_MAP, broadcast_event_async
         event_type = EVENT_MAP.get(action)
@@ -403,12 +410,13 @@ class FlashAPI:
                 self._add_history_route(table, schema.name, lookup_field, model_schema=schema)
 
         if "update" in schema.permissions:
-            self._add_update_route(table, input_fields, formatter, storage, schema.name, update_model_cls, model_schema, lookup_field)
+            # bulk first: /{item_id} would otherwise capture "bulk"
             self._add_bulk_update_route(table, input_fields, formatter, storage, schema.name, model_schema, lookup_field)
+            self._add_update_route(table, input_fields, formatter, storage, schema.name, update_model_cls, model_schema, lookup_field)
 
         if "delete" in schema.permissions:
-            self._add_delete_route(table, storage, schema.name, lookup_field)
             self._add_bulk_delete_route(table, storage, schema.name, model_schema, lookup_field)
+            self._add_delete_route(table, storage, schema.name, lookup_field)
 
     def _add_list_route(self, table, field_names, formatter, storage, tag, expandable, model_schema) -> None:
         bp = self._base_path
@@ -517,10 +525,6 @@ class FlashAPI:
 
     def _add_create_route(self, table, input_fields, formatter, storage, tag, body_model, model_schema) -> None:
         bp = self._base_path
-        audit = self._audit
-        webhook = self._webhook
-        metrics = self._metrics
-        entity_audit = model_schema.audit
 
         @self._app.post(f"{bp}/{table}", status_code=201, tags=[tag], name=f"{table}_create")
         async def route(request: Request, body: body_model):
@@ -537,22 +541,14 @@ class FlashAPI:
                 return _bad_reference()
 
             item = storage.create(table, data)
-            metrics.record("CREATE", tag, str(item.get("id", "")))
-            if audit and entity_audit:
-                audit.record("CREATE", tag, item.get("id", ""), performed_by=self._get_performer(user))
-            if webhook:
-                webhook.dispatch("CREATE", tag, item.get("id", ""), filter_response(item, model_schema))
+            self._record(model_schema, "CREATE", item, user)
             await self._broadcast(model_schema, "CREATE", item)
             item = filter_response(item, model_schema)
             return create_item_response(item, formatter)
 
     def _add_update_route(self, table, input_fields, formatter, storage, tag, body_model, model_schema, lookup_field="id") -> None:
         bp = self._base_path
-        audit = self._audit
-        webhook = self._webhook
-        metrics = self._metrics
         lf = lookup_field
-        entity_audit = model_schema.audit
 
         @self._app.put(f"{bp}/{table}/{{item_id}}", tags=[tag], name=f"{table}_update")
         async def route(request: Request, item_id: str, body: body_model):
@@ -585,22 +581,14 @@ class FlashAPI:
                     status_code=404,
                     content=create_error_response("Not found", 404),
                 )
-            metrics.record("UPDATE", tag, str(item_id))
-            if audit and entity_audit:
-                audit.record("UPDATE", tag, old_item.get("id", item_id), performed_by=self._get_performer(user), old_data=old_item, new_data=item)
-            if webhook:
-                webhook.dispatch("UPDATE", tag, item_id, filter_response(item, model_schema))
+            self._record(model_schema, "UPDATE", item, user, old=old_item)
             await self._broadcast(model_schema, "UPDATE", item)
             item = filter_response(item, model_schema)
             return create_item_response(item, formatter)
 
     def _add_delete_route(self, table, storage, tag, lookup_field="id") -> None:
         bp = self._base_path
-        audit = self._audit
-        webhook = self._webhook
-        metrics = self._metrics
         lf = lookup_field
-        schema_audit = next((s.audit for s in self._schemas if s.name == tag), False)
         schema_soft_delete = next((s.soft_delete for s in self._schemas if s.name == tag), False)
         _model_schema = next((s for s in self._schemas if s.name == tag), None)
 
@@ -635,11 +623,7 @@ class FlashAPI:
                     status_code=404,
                     content=create_error_response("Not found", 404),
                 )
-            metrics.record("DELETE", tag, str(item_id))
-            if audit and schema_audit:
-                audit.record("DELETE", tag, existing.get("id", item_id), performed_by=self._get_performer(user))
-            if webhook:
-                webhook.dispatch("DELETE", tag, item_id, {})
+            self._record(_model_schema, "DELETE", existing, user)
             await self._broadcast(_model_schema, "DELETE", existing)
             return None
 
@@ -708,6 +692,7 @@ class FlashAPI:
             succeeded = 0
             failed = 0
             results = []
+            written = []
             for item_data in body:
                 try:
                     data = {k: v for k, v in item_data.items() if k in input_fields}
@@ -717,11 +702,15 @@ class FlashAPI:
                         failed += 1
                         continue
                     item = storage.create(table, data)
+                    written.append((item, None))
                     item = filter_response(item, model_schema)
                     results.append(item)
                     succeeded += 1
                 except Exception:
                     failed += 1
+            for record, old in written:
+                self._record(model_schema, "CREATE", record, user, old=old)
+                await self._broadcast(model_schema, "CREATE", record)
             return {
                 "data": results,
                 "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
@@ -750,6 +739,7 @@ class FlashAPI:
             succeeded = 0
             failed = 0
             results = []
+            written = []
             for item_data in body:
                 try:
                     item_id = item_data.get(lf)
@@ -771,6 +761,7 @@ class FlashAPI:
                         continue
                     item = storage.update(table, lookup_id, data, lookup_field=lf) if data else existing
                     if item:
+                        written.append((item, existing))
                         item = filter_response(item, model_schema)
                         results.append(item)
                         succeeded += 1
@@ -778,6 +769,9 @@ class FlashAPI:
                         failed += 1
                 except Exception:
                     failed += 1
+            for record, old in written:
+                self._record(model_schema, "UPDATE", record, user, old=old)
+                await self._broadcast(model_schema, "UPDATE", record)
             return {
                 "data": results,
                 "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
@@ -806,6 +800,7 @@ class FlashAPI:
             scope_filter = self._get_scope_filter(user, role, model_schema)
             succeeded = 0
             failed = 0
+            written = []
             for item_id in body:
                 try:
                     lookup_id = _parse_lookup_id(str(item_id), lf)
@@ -818,11 +813,15 @@ class FlashAPI:
                         continue
                     deleted = storage.delete(table, lookup_id, soft=soft, lookup_field=lf)
                     if deleted:
+                        written.append((existing, None))
                         succeeded += 1
                     else:
                         failed += 1
                 except Exception:
                     failed += 1
+            for record, old in written:
+                self._record(model_schema, "DELETE", record, user, old=old)
+                await self._broadcast(model_schema, "DELETE", record)
             return {
                 "data": [],
                 "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},

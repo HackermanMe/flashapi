@@ -8,6 +8,7 @@ from flashapi.core.custom_routes import (
     custom_routes_to_openapi_paths,
     discover_flask_views,
 )
+from flashapi.core.effects import record_write
 from flashapi.core.relations import find_expandable_fields, resolve_relations
 from flashapi.core.response import create_error_response, create_item_response, create_list_response
 from flashapi.core.schema import Model, ModelSchema
@@ -418,6 +419,12 @@ def _create_flask_routes(
             return ""
         return auth_backend.get_user_identifier(user)
 
+    def _record(action: str, record: dict, user, old: dict | None = None) -> None:
+        record_write(
+            schema, action, record, old=old, by=_get_performer(user),
+            audit=audit_log, webhook=webhook, metrics=metrics,
+        )
+
     def _broadcast(action: str, record: dict) -> None:
         from flashapi.features.websocket import EVENT_MAP, broadcast_event
         event_type = EVENT_MAP.get(action)
@@ -536,12 +543,7 @@ def _create_flask_routes(
                 return _bad_reference()
 
             item = storage.create(_table, data)
-            if _metrics:
-                _metrics.record("CREATE", entity_name, str(item.get("id", "")))
-            if _audit and entity_audit:
-                _audit.record("CREATE", entity_name, item.get("id", ""), performed_by=_get_performer(user))
-            if _webhook:
-                _webhook.dispatch("CREATE", entity_name, item.get("id", ""), filter_response(item, _schema))
+            _record("CREATE", item, user)
             _broadcast("CREATE", item)
             item = filter_response(item, _schema)
             return jsonify(create_item_response(item, formatter)), 201
@@ -573,12 +575,7 @@ def _create_flask_routes(
             item = storage.update(_table, item_id, data, lookup_field=_lf) if data else old_item
             if item is None:
                 return jsonify(create_error_response("Not found", 404)), 404
-            if _metrics:
-                _metrics.record("UPDATE", entity_name, str(item_id))
-            if _audit and entity_audit:
-                _audit.record("UPDATE", entity_name, old_item.get("id", item_id), performed_by=_get_performer(user), old_data=old_item, new_data=item)
-            if _webhook:
-                _webhook.dispatch("UPDATE", entity_name, item_id, filter_response(item, _schema))
+            _record("UPDATE", item, user, old=old_item)
             _broadcast("UPDATE", item)
             item = filter_response(item, _schema)
             return jsonify(create_item_response(item, formatter))
@@ -602,12 +599,7 @@ def _create_flask_routes(
             deleted = storage.delete(_table, item_id, soft=supports_soft_delete, lookup_field=_lf)
             if not deleted:
                 return jsonify(create_error_response("Not found", 404)), 404
-            if _metrics:
-                _metrics.record("DELETE", entity_name, str(item_id))
-            if _audit and entity_audit:
-                _audit.record("DELETE", entity_name, existing.get("id", item_id), performed_by=_get_performer(user))
-            if _webhook:
-                _webhook.dispatch("DELETE", entity_name, item_id, {})
+            _record("DELETE", existing, user)
             _broadcast("DELETE", existing)
             return "", 204
 
@@ -644,6 +636,7 @@ def _create_flask_routes(
             succeeded = 0
             failed = 0
             results = []
+            written = []
             for item_data in body:
                 try:
                     data = {k: v for k, v in item_data.items() if k in _input}
@@ -653,11 +646,15 @@ def _create_flask_routes(
                         failed += 1
                         continue
                     item = storage.create(_table, data)
+                    written.append((item, None))
                     item = filter_response(item, _schema)
                     results.append(item)
                     succeeded += 1
                 except Exception:
                     failed += 1
+            for record, old in written:
+                _record("CREATE", record, user, old=old)
+                _broadcast("CREATE", record)
             return jsonify({
                 "data": results,
                 "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
@@ -680,6 +677,7 @@ def _create_flask_routes(
             succeeded = 0
             failed = 0
             results = []
+            written = []
             for item_data in body:
                 try:
                     item_id = item_data.get(_lf)
@@ -700,6 +698,7 @@ def _create_flask_routes(
                         continue
                     item = storage.update(_table, item_id, data, lookup_field=_lf) if data else existing
                     if item:
+                        written.append((item, existing))
                         item = filter_response(item, _schema)
                         results.append(item)
                         succeeded += 1
@@ -707,6 +706,9 @@ def _create_flask_routes(
                         failed += 1
                 except Exception:
                     failed += 1
+            for record, old in written:
+                _record("UPDATE", record, user, old=old)
+                _broadcast("UPDATE", record)
             return jsonify({
                 "data": results,
                 "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
@@ -728,6 +730,7 @@ def _create_flask_routes(
             scope_filter = _get_scope(user, role)
             succeeded = 0
             failed = 0
+            written = []
             for item_id in body:
                 try:
                     existing = storage.get(_table, item_id, lookup_field=_lf)
@@ -739,11 +742,15 @@ def _create_flask_routes(
                         continue
                     deleted = storage.delete(_table, item_id, soft=supports_soft_delete, lookup_field=_lf)
                     if deleted:
+                        written.append((existing, None))
                         succeeded += 1
                     else:
                         failed += 1
                 except Exception:
                     failed += 1
+            for record, old in written:
+                _record("DELETE", record, user, old=old)
+                _broadcast("DELETE", record)
             return jsonify({
                 "data": [],
                 "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
