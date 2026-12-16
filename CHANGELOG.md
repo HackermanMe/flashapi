@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.0](https://github.com/HackermanMe/flashapi/compare/v0.4.0...v0.5.0) (2026-12-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* a scoped model needs an auth_backend, a user without tenant gets a 403, the dashboard metrics are for administrators, WebSocket connections must come from the same origin and bulk requests are limited to 1000 items.
+
+### Bug Fixes
+
+* enforce access, tenant and field visibility rules on every generated route ([96932ab](https://github.com/HackermanMe/flashapi/commit/96932ab526729f9688fcb2eb85b1b87c59f38496))
+* refuse cross-origin writes that carry cookies ([7a6e461](https://github.com/HackermanMe/flashapi/commit/7a6e461e1a148e9412d86062679735d54420204a))
+
 ## [0.4.0](https://github.com/HackermanMe/flashapi/compare/v0.3.0...v0.4.0) (2026-09-18)
 
 
