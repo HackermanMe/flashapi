@@ -49,6 +49,7 @@ class Auth(AuthBackend):
 urlpatterns = [path("api/", include(generate_urls(
     [Model(Note, access="authenticated", scope="tenant", tenant_field="tenant", soft_delete=True, cache=True)],
     auth_backend=Auth(),
+    idempotency=True,
 )))]
 get_health_check()._checks.pop("database", None)  # a global registry: keep it out of the other tests
 
@@ -132,3 +133,39 @@ def test_reads_are_cached_until_a_write(api):
     assert client.get(url, headers=B).status_code == 404
     client.put(url, {"text": "u"}, content_type="application/json", headers=A)
     assert client.get(url, headers=A).json()["data"]["text"] == "u"
+
+
+def test_a_repeated_write_is_executed_once(api):
+    client, _ = api
+    headers = {**A, "Idempotency-Key": "django-adapter-key"}
+    before = Note.objects.count()
+    responses = [
+        client.post("/api/notes/", {"text": "i"}, content_type="application/json", headers=headers)
+        for _ in range(2)
+    ]
+    assert [r.status_code for r in responses] == [201, 201]
+    assert responses[1].headers["Idempotency-Replay"] == "true"
+    assert Note.objects.count() == before + 1
+
+
+def test_the_django_middleware_reads_the_key_and_keeps_senders_apart():
+    from django.http import JsonResponse
+    from django.test import RequestFactory
+
+    from flashapi.features.idempotency import DjangoIdempotencyMiddleware
+
+    calls = []
+
+    def view(request):
+        calls.append(1)
+        return JsonResponse({"call": len(calls)}, status=201)
+
+    middleware = DjangoIdempotencyMiddleware(view)
+
+    def post(token):
+        headers = {"Idempotency-Key": "middleware-key", "Authorization": token}
+        return middleware(RequestFactory().post("/x", "{}", "application/json", headers=headers))
+
+    assert post("ann").content == post("ann").content
+    assert post("bob").content != post("ann").content
+    assert len(calls) == 2

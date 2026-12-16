@@ -16,6 +16,7 @@ from flashapi.core.visibility import export_fields, filter_response, select_fiel
 from flashapi.docs.openapi import generate_openapi_schema, get_swagger_html
 from flashapi.features import apply_filters, apply_search, apply_sorting, paginate
 from flashapi.features.health import get_health_check
+from flashapi.features.idempotency import Idempotency, IdempotencyStore
 from flashapi.inspectors import inspect_model
 from flashapi.storage.auto import AutoStorage
 from flashapi.storage.cached import CachedStorage
@@ -42,6 +43,7 @@ def register_models(
     rate_window: int = 60,
     auth_backend=None,
     trusted_origins: list[str] | None = None,
+    idempotency: bool | IdempotencyStore = False,
 ) -> None:
     """Register models on an existing Flask app."""
     from flask import Blueprint
@@ -146,6 +148,10 @@ def register_models(
     # Rate limit middleware
     if rate_limiter:
         _add_rate_limit_middleware(app, rate_limiter)
+
+    guard = Idempotency.from_option(idempotency, auth_backend)
+    if guard:  # after the rate limiter: a refused request reserves nothing
+        _add_idempotency_hooks(app, guard, base_path)
 
     if docs:
         _add_docs_routes(blueprint, all_schemas, custom_routes or [], flask_app=app)
@@ -260,6 +266,34 @@ def _add_rate_limit_middleware(app, rate_limiter) -> None:
             response.headers["X-RateLimit-Remaining"] = str(remaining)
             response.headers["X-RateLimit-Reset"] = str(reset)
         return response
+
+
+def _add_idempotency_hooks(app, guard: Idempotency, base_path: str) -> None:
+    from flask import Response, g, request
+
+    @app.before_request
+    def _check_idempotency_key():
+        if not request.path.startswith(base_path + "/") or not guard.applies(request.method, request.headers):
+            return None
+        path = request.full_path.rstrip("?")
+        answer, g.flash_idempotency = guard.begin(request, request.method, path, request.get_data())
+        if answer:
+            status, body, headers = answer
+            return Response(body, status=status, headers=headers)
+        return None
+
+    @app.after_request
+    def _keep_idempotent_response(response):
+        ticket = g.pop("flash_idempotency", None)
+        if ticket:
+            guard.finish(ticket, response.status_code, response.get_data(as_text=True), response.content_type)
+        return response
+
+    @app.teardown_request
+    def _release_idempotency_key(_error):
+        ticket = g.pop("flash_idempotency", None)
+        if ticket:  # the request died before it could answer
+            guard.finish(ticket, 500, "")
 
 
 def _refused(status: int):

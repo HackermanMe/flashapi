@@ -17,6 +17,7 @@ from flashapi.features import apply_filters, apply_search, apply_sorting, pagina
 from flashapi.features.dashboard import DASHBOARD_HTML, MetricsCollector
 from flashapi.features.export import CONTENT_TYPES, EXPORTERS
 from flashapi.features.health import get_health_check
+from flashapi.features.idempotency import Idempotency, IdempotencyStore
 from flashapi.inspectors import inspect_model
 from flashapi.storage.auto import AutoStorage
 from flashapi.storage.cached import CachedStorage
@@ -99,6 +100,7 @@ class FlashAPI:
         rate_window: int = 60,
         auth_backend=None,
         trusted_origins: list[str] | None = None,
+        idempotency: bool | IdempotencyStore = False,
     ) -> None:
         self._app = FastAPI(
             title="FlashAPI",
@@ -128,6 +130,11 @@ class FlashAPI:
         if webhook_urls:
             from flashapi.features.webhooks import WebhookDispatcher
             self._webhook = WebhookDispatcher(webhook_urls)
+
+        # Idempotency, added first so that the rate limiter wraps it
+        guard = Idempotency.from_option(idempotency, auth_backend)
+        if guard:
+            self._add_idempotency_middleware(guard)
 
         # Rate limiting
         self._rate_limiter = None
@@ -318,6 +325,35 @@ class FlashAPI:
 
         # Mark ready after all routes are registered
         health_check.mark_ready()
+
+    def _add_idempotency_middleware(self, guard: Idempotency) -> None:
+        from starlette.middleware.base import BaseHTTPMiddleware
+
+        base_path = self._base_path
+
+        class IdempotencyMiddleware(BaseHTTPMiddleware):
+            async def dispatch(self, request, call_next):
+                path = request.url.path
+                if not path.startswith(base_path + "/") or not guard.applies(request.method, request.headers):
+                    return await call_next(request)
+                if request.url.query:
+                    path = f"{path}?{request.url.query}"
+                answer, ticket = guard.begin(request, request.method, path, await request.body())
+                if answer:
+                    status, body, headers = answer
+                    return Response(content=body, status_code=status, headers=headers)
+                status, content, response = 500, b"", None
+                try:
+                    response = await call_next(request)
+                    content = b"".join([chunk async for chunk in response.body_iterator])
+                    status = response.status_code
+                finally:
+                    # shortcut: answers are stored as UTF-8 text, a binary one would not replay intact
+                    content_type = response.headers.get("content-type") if response else None
+                    guard.finish(ticket, status, content.decode("utf-8", "replace"), content_type)
+                return Response(content=content, status_code=status, headers=dict(response.headers))
+
+        self._app.add_middleware(IdempotencyMiddleware)
 
     def _add_rate_limit_middleware(self) -> None:
         from starlette.middleware.base import BaseHTTPMiddleware

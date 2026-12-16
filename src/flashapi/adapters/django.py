@@ -15,6 +15,7 @@ from flashapi.core.visibility import export_fields, filter_response, select_fiel
 from flashapi.docs.openapi import generate_openapi_schema, get_swagger_html
 from flashapi.features import apply_filters, apply_search, apply_sorting, paginate
 from flashapi.features.health import get_health_check
+from flashapi.features.idempotency import Idempotency, IdempotencyStore, guard_django_view
 from flashapi.inspectors import inspect_model
 from flashapi.storage.cached import CachedStorage
 from flashapi.storage.orm import DjangoORMStorage
@@ -38,11 +39,13 @@ def generate_urls(
     rate_window: int = 60,
     auth_backend=None,
     trusted_origins: list[str] | None = None,
+    idempotency: bool | IdempotencyStore = False,
 ):
     """Generate Django URL patterns for the given models (spec v1 compliant)."""
     urlpatterns = []
     all_schemas: list[ModelSchema] = []
     access = Access(auth_backend, trusted_origins)
+    guard = Idempotency.from_option(idempotency, auth_backend)
 
     # Webhooks
     webhook = None
@@ -108,6 +111,9 @@ def generate_urls(
             audit_log=audit_log, webhook=webhook, metrics=metrics,
             auth_backend=auth_backend, access=access,
         )
+        if guard:
+            for pattern in patterns:
+                pattern.callback = guard_django_view(pattern.callback, guard)
         urlpatterns.extend(patterns)
 
     # Dashboard

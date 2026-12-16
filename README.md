@@ -202,9 +202,14 @@ FlashAPI(
     rate_window=60,         # 60 seconds window
 )
 
-# Enable idempotency (prevents duplicate operations from double-click/retry)
-# Client sends: Idempotency-Key: <uuid> header
-# Same key + same request → returns stored response (no duplicate created)
+# Execute a repeated write only once (double click, network retry): off by default.
+# The client sends an Idempotency-Key header. Same key and same request: the stored answer is returned.
+# Same key, other request: 422. First request still running: 409. A key belongs to its user and tenant.
+FlashAPI(models=[Order], idempotency=True)  # in memory
+
+# Keep the keys across restarts
+from flashapi.features.idempotency import SQLiteIdempotencyStore
+FlashAPI(models=[Order], idempotency=SQLiteIdempotencyStore("idempotency.db"))
 
 # Cache the GET responses of a model: off by default, emptied by every write made through the API
 FlashAPI(models=[Model(Product, cache=True, cache_ttl=300)])
