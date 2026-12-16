@@ -34,8 +34,9 @@ def _matches(record: dict, scope: dict) -> bool:
 
 
 class Access:
-    def __init__(self, auth_backend=None) -> None:
+    def __init__(self, auth_backend=None, trusted_origins: list[str] | None = None) -> None:
         self.auth = auth_backend
+        self.trusted_origins = trusted_origins
         self.schemas: dict[str, ModelSchema] = {}
         self.storages: dict[str, Any] = {}
 
@@ -75,6 +76,8 @@ class Access:
         """Returns (user, role, status). status is None when access is granted, else 401 or 403."""
         if self.auth is None:
             return None, "admin", None
+        if operation in ("create", "update", "delete") and self._forged(request):
+            return None, "public", 403
         if not schema.scope and _is_public(schema.access, operation):
             return None, "public", None
         user = self.auth.authenticate(request)
@@ -84,6 +87,13 @@ class Access:
         if not check_access(role, schema.access, operation) or self.scope(user, role, schema) is None:
             return user, role, 403
         return user, role, None
+
+    def _forged(self, request) -> bool:
+        """A write that carries cookies and comes from another site: CSRF."""
+        headers = request.headers
+        if not headers.get("cookie") or headers.get("authorization"):
+            return False
+        return not same_origin(headers.get("origin"), headers.get("host"), self.trusted_origins)
 
     def readable(self, user, role: str, schema: ModelSchema, item_id, lookup_field: str = "id"):
         """The record as stored if it exists and is in the scope of the user, else None."""

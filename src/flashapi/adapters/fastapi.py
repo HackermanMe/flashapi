@@ -96,7 +96,7 @@ class FlashAPI:
         rate_limit: int | None = None,
         rate_window: int = 60,
         auth_backend=None,
-        websocket_origins: list[str] | None = None,
+        trusted_origins: list[str] | None = None,
     ) -> None:
         self._app = FastAPI(
             title="FlashAPI",
@@ -139,8 +139,8 @@ class FlashAPI:
 
         # Auth
         self._auth_backend = auth_backend
-        self._access = Access(auth_backend)
-        self._websocket_origins = websocket_origins
+        self._access = Access(auth_backend, trusted_origins)
+        self._trusted_origins = trusted_origins
 
         for model_entry in models:
             self._prepare_model(model_entry)
@@ -219,7 +219,7 @@ class FlashAPI:
 
         bp = self._base_path
         auth_backend = self._auth_backend
-        origins = self._websocket_origins
+        origins = self._trusted_origins
 
         class _FastAPIConnection:
             def __init__(self, ws: WebSocket) -> None:

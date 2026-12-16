@@ -103,3 +103,12 @@ def test_the_rate_limit_ignores_a_forged_address():
         META = {"HTTP_X_FORWARDED_FOR": "1.2.3.4", "REMOTE_ADDR": "10.0.0.1"}
 
     assert FlashAPIRateLimitMiddleware(None)._get_client_ip(Request()) == "10.0.0.1"
+
+
+def test_another_site_cannot_write_with_the_cookie_of_a_user(api):
+    client, note = api
+    client.cookies["sessionid"] = "1"
+    forged = {**A, "origin": "https://evil.example"}
+    assert client.delete(f"/api/notes/{note}/", headers=forged).status_code == 403
+    own = {**A, "origin": "http://testserver", "host": "testserver"}
+    assert client.delete(f"/api/notes/{note}/", headers=own).status_code == 204

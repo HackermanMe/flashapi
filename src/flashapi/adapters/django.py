@@ -35,11 +35,12 @@ def generate_urls(
     rate_limit: int | None = None,
     rate_window: int = 60,
     auth_backend=None,
+    trusted_origins: list[str] | None = None,
 ):
     """Generate Django URL patterns for the given models (spec v1 compliant)."""
     urlpatterns = []
     all_schemas: list[ModelSchema] = []
-    access = Access(auth_backend)
+    access = Access(auth_backend, trusted_origins)
 
     # Webhooks
     webhook = None
