@@ -9,6 +9,7 @@ from flashapi.core.custom_routes import (
     discover_flask_views,
 )
 from flashapi.core.effects import record_write
+from flashapi.core.operations import FlashAPIError, FlashOperations
 from flashapi.core.problem import MEDIA_TYPE, problem
 from flashapi.core.relations import find_expandable_fields, resolve_relations
 from flashapi.core.response import create_item_response, create_list_response
@@ -51,8 +52,8 @@ def register_models(
     auth_backend=None,
     trusted_origins: list[str] | None = None,
     idempotency: bool | IdempotencyStore = False,
-) -> None:
-    """Register models on an existing Flask app."""
+) -> FlashOperations:
+    """Register models on an existing Flask app. Returns the operations to use them from your own code."""
     from flask import Blueprint
 
     session_factory = None
@@ -88,6 +89,7 @@ def register_models(
     # Metrics
     from flashapi.features.dashboard import MetricsCollector
     metrics = MetricsCollector()
+    operations = FlashOperations(access, audit=audit_log, webhook=webhook, metrics=metrics)
 
     for model_entry in models:
         wrapper = model_entry if isinstance(model_entry, Model) else Model(model_entry)
@@ -116,6 +118,7 @@ def register_models(
         schema.cache_ttl = wrapper.cache_ttl
         storage = CachedStorage(storage, schema.cache_ttl)
         access.register(schema, storage)
+        operations.register(schema, wrapper.model_class)
         storages[schema.plural] = storage
         all_schemas.append(schema)
         expandable: dict = {}
@@ -168,6 +171,7 @@ def register_models(
 
     _add_error_handlers(app, base_path)
     app.register_blueprint(blueprint)
+    return operations
 
 
 def _add_websocket_route(app, base_path: str, auth_backend=None, origins=None) -> None:
@@ -319,6 +323,10 @@ def _add_error_handlers(app, base_path: str) -> None:
             return error
         code = {405: "OPERATION_NOT_ALLOWED"}.get(error.code)
         return _problem(error.description or error.name, error.code, code)
+
+    @app.errorhandler(FlashAPIError)
+    def refused_by_operations(error):
+        return _problem(error.message, error.status, error.code, **error.extra)
 
     @app.errorhandler(Exception)
     def crashed(error):

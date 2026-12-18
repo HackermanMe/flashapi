@@ -9,6 +9,7 @@ from flashapi.core.custom_routes import (
     discover_django_views,
 )
 from flashapi.core.effects import record_write
+from flashapi.core.operations import FlashAPIError, FlashOperations
 from flashapi.core.problem import MEDIA_TYPE, problem
 from flashapi.core.response import create_item_response, create_list_response
 from flashapi.core.schema import Model, ModelSchema
@@ -81,6 +82,10 @@ def generate_urls(
     except Exception:
         pass
 
+    operations = FlashOperations(access, audit=audit_log, webhook=webhook, metrics=metrics)
+    global _OPERATIONS
+    _OPERATIONS = operations
+
     for model_entry in models:
         wrapper = model_entry if isinstance(model_entry, Model) else Model(model_entry)
 
@@ -102,6 +107,7 @@ def generate_urls(
         schema.cache_ttl = wrapper.cache_ttl
         storage = CachedStorage(storage, schema.cache_ttl)
         access.register(schema, storage)
+        operations.register(schema, wrapper.model_class)
         all_schemas.append(schema)
 
         metrics.register_entity(
@@ -160,6 +166,32 @@ def _create_api_root_view(schemas: list[ModelSchema], docs: bool):
         return JsonResponse({"resources": resources, "links": links})
 
     return [path("", api_root, name="flashapi_root")]
+
+
+_OPERATIONS = None
+
+
+def get_operations() -> FlashOperations:
+    """The operations of the last generate_urls() call: use the models from your own code."""
+    if _OPERATIONS is None:
+        raise RuntimeError("generate_urls() has not run yet")
+    return _OPERATIONS
+
+
+class FlashAPIErrorMiddleware:
+    """Add 'flashapi.adapters.django.FlashAPIErrorMiddleware' to MIDDLEWARE so that a FlashAPIError
+    raised by your own views becomes a problem document."""
+
+    def __init__(self, get_response) -> None:
+        self.get_response = get_response
+
+    def __call__(self, request):
+        return self.get_response(request)
+
+    def process_exception(self, request, exception):
+        if isinstance(exception, FlashAPIError):
+            return _problem(request, exception.message, exception.status, exception.code, **exception.extra)
+        return None
 
 
 def _register_rate_limit_middleware(rate_limiter) -> None:

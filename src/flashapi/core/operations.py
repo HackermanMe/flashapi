@@ -1,0 +1,161 @@
+"""The generated behaviour, for the code of the application.
+
+Write through FlashOperations from a custom route or a job and you get what the generated routes
+give: audit, webhooks, real-time events, cache eviction, soft delete, and the tenant or owner scope
+of the caller. It does not check permissions: on a route, that is up to you (or the auth backend).
+
+`user` is the caller. Leave it out for a job: nothing is restricted. `data` has the form and the
+limits of a request body (read-only fields are ignored); what only the application may write goes in `set`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from flashapi.core.access import Access, queryable_fields
+from flashapi.core.effects import record_write
+from flashapi.core.visibility import filter_input, missing_fields
+from flashapi.features import apply_filters, apply_search, apply_sorting, paginate
+
+_STATUS = {"NOT_FOUND": 404, "ACCESS_DENIED": 403, "UNKNOWN_REFERENCE": 400, "VALIDATION_FAILED": 400}
+
+
+class FlashAPIError(Exception):
+    """A refusal with a stable code. Out of a FlashAPI route it becomes a problem document."""
+
+    def __init__(self, code: str, message: str, **extra: Any) -> None:
+        super().__init__(message)
+        self.code, self.message, self.status, self.extra = code, message, _STATUS[code], extra
+
+
+@dataclass
+class Page:
+    items: list[dict]
+    total: int
+    page: int = 0
+    size: int = 20
+
+
+def _not_found(schema) -> FlashAPIError:
+    return FlashAPIError("NOT_FOUND", f"{schema.name} not found")
+
+
+class FlashOperations:
+    def __init__(self, access: Access, *, audit=None, webhook=None, metrics=None, broadcast=None) -> None:
+        self._access, self._audit, self._webhook, self._metrics = access, audit, webhook, metrics
+        self._broadcast = broadcast or self._broadcast_now
+        self._schemas: dict[Any, Any] = {}
+
+    def register(self, schema, model_class: type) -> None:
+        self._schemas.update({model_class: schema, schema.plural: schema, schema.name: schema})
+
+    # -- reads -------------------------------------------------------------
+
+    def find(self, entity, id, *, user=None) -> dict | None:
+        schema, role = self._resolve(entity, user)
+        return self._access.readable(user, role, schema, id, schema.lookup_field)
+
+    def list(self, entity, *, user=None, page: int = 0, size: int = 20, filters: dict | None = None,
+             sort: str | None = None, search: str | None = None, deleted: bool = False) -> Page:
+        schema, role = self._resolve(entity, user)
+        scope = self._access.scope(user, role, schema)
+        items = [] if scope is None else self._access.storages[schema.plural].list_all(
+            schema.plural, only_deleted=deleted and schema.soft_delete,
+        )
+        items = [i for i in items if all(i.get(k) == v for k, v in (scope or {}).items())]
+        fields = queryable_fields(schema)
+        items = apply_sorting(apply_search(apply_filters(items, filters or {}, fields), search, fields), sort, fields)
+        page_items, total = paginate(items, page, size)
+        return Page(page_items, total, page, size)
+
+    def history(self, entity, id, *, user=None) -> list[dict]:
+        schema, role = self._resolve(entity, user)
+        entries = None if self._audit is None else self._access.history(user, role, schema, id, self._audit)
+        if entries is None:
+            raise _not_found(schema)
+        return entries
+
+    # -- writes ------------------------------------------------------------
+
+    def create(self, entity, data: dict, *, user=None, set: dict | None = None) -> dict:
+        schema, role = self._resolve(entity, user)
+        scope = self._access.scope(user, role, schema)
+        if scope is None:
+            raise FlashAPIError("ACCESS_DENIED", "Forbidden")
+        data = {**filter_input(data, schema), **scope, **self._current_user(schema, user), **(set or {})}
+        self._check(user, role, schema, data, creating=True)
+        item = self._access.storages[schema.plural].create(schema.plural, data)
+        self._done("CREATE", schema, item, user)
+        return item
+
+    def update(self, entity, id, data: dict, *, user=None, set: dict | None = None) -> dict:
+        schema, role = self._resolve(entity, user)
+        old = self._access.readable(user, role, schema, id, schema.lookup_field)
+        if old is None:
+            raise _not_found(schema)
+        data = {**self._access.writable_on_update(user, role, schema, filter_input(data, schema)), **(set or {})}
+        self._check(user, role, schema, data)
+        storage = self._access.storages[schema.plural]
+        item = storage.update(schema.plural, id, data, lookup_field=schema.lookup_field) if data else old
+        if item is None:
+            raise _not_found(schema)
+        self._done("UPDATE", schema, item, user, old=old)
+        return item
+
+    def delete(self, entity, id, *, user=None) -> None:
+        schema, role = self._resolve(entity, user)
+        existing = self._access.readable(user, role, schema, id, schema.lookup_field)
+        storage = self._access.storages[schema.plural]
+        if existing is None or not storage.delete(
+            schema.plural, id, soft=schema.soft_delete, lookup_field=schema.lookup_field,
+        ):
+            raise _not_found(schema)
+        self._done("DELETE", schema, existing, user)
+
+    def restore(self, entity, id, *, user=None) -> None:
+        schema, role = self._resolve(entity, user)
+        record = self._access.may_restore(user, role, schema, id, schema.lookup_field)
+        storage = self._access.storages[schema.plural]
+        if record is None or not storage.restore(schema.plural, id, lookup_field=schema.lookup_field):
+            raise _not_found(schema)
+        self._broadcast(schema, "RESTORE", record)
+
+    # -- internals ---------------------------------------------------------
+
+    def _resolve(self, entity, user):
+        schema = self._schemas.get(entity)
+        if schema is None:
+            raise LookupError(f"{entity!r} is not a model of this FlashAPI")
+        auth = self._access.auth
+        return schema, (auth.get_role(user) if auth is not None and user is not None else "admin")
+
+    def _current_user(self, schema, user) -> dict:
+        name, auth = schema.current_user_field, self._access.auth
+        owner = auth.get_owner_id(user) if name and auth is not None and user is not None else None
+        if owner is None:
+            return {}
+        return {name if any(f.name == name for f in schema.fields) else f"{name}_id": owner}
+
+    def _check(self, user, role, schema, data: dict, *, creating: bool = False) -> None:
+        refused = missing_fields(schema, data) if creating else []
+        if refused:
+            raise FlashAPIError("VALIDATION_FAILED", "Validation failed", details=refused)
+        if not self._access.references_allowed(user, role, schema, data):
+            raise FlashAPIError("UNKNOWN_REFERENCE", "Unknown reference")
+
+    def _done(self, action: str, schema, record: dict, user, old: dict | None = None) -> None:
+        auth = self._access.auth
+        record_write(
+            schema, action, record, old=old,
+            by=auth.get_user_identifier(user) if auth is not None and user is not None else "",
+            audit=self._audit, webhook=self._webhook, metrics=self._metrics,
+        )
+        self._broadcast(schema, action, record)
+
+    def _broadcast_now(self, schema, action: str, record: dict) -> None:
+        from flashapi.features.websocket import EVENT_MAP, broadcast_event
+
+        event_type = EVENT_MAP.get(action)
+        if event_type:
+            broadcast_event(schema.name, event_type, **self._access.event(schema, action, record))

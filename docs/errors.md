@@ -23,7 +23,7 @@ Every error FlashAPI sends is a problem document ([RFC 9457](https://www.rfc-edi
 | `correlationId` | Find the request in your logs. It is the `X-Request-Id` (or `X-Correlation-Id`) the caller sent, else a new one |
 | `error` | Same text as `detail`, kept for clients written before 0.6. Deprecated |
 
-`RATE_LIMITED` adds `retryAfter`. SQL, class names and stack traces are never sent: they go to the server log.
+`RATE_LIMITED` adds `retryAfter`. Your own code can raise the same errors with `FlashAPIError` (see [custom-logic.md](custom-logic.md)). SQL, class names and stack traces are never sent: they go to the server log.
 
 ## Codes
 

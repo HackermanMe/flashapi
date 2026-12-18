@@ -179,3 +179,32 @@ def test_errors_are_problem_documents(api):
     assert (body["code"], body["status"], body["instance"]) == ("NOT_FOUND", 404, "/api/notes/999/")
     refused = client.post("/api/notes/", {}, content_type="application/json", headers=A)
     assert (refused.status_code, refused.json()["code"]) == (400, "VALIDATION_FAILED")
+
+
+def test_operations_write_with_the_traces_of_a_route(api):
+    from flashapi import FlashAPIError
+    from flashapi.django import get_operations
+
+    ops = get_operations()
+    note = ops.create(Note, {"text": "from code"}, user="ann@acme")
+    assert note["tenant"] == "acme"
+    assert ops.find(Note, note["id"], user="bob@globex") is None
+    ops.update(Note, note["id"], {"text": "changed"}, user="ann@acme")
+    history = ops.history(Note, note["id"], user="ann@acme")
+    assert [entry["action"] for entry in history][-2:] == ["CREATE", "UPDATE"]
+    with pytest.raises(FlashAPIError) as refused:
+        ops.delete(Note, note["id"], user="bob@globex")
+    assert refused.value.code == "NOT_FOUND"
+
+
+def test_the_django_middleware_turns_an_operations_error_into_a_problem():
+    from django.test import RequestFactory
+
+    from flashapi import FlashAPIError
+    from flashapi.adapters.django import FlashAPIErrorMiddleware
+
+    middleware = FlashAPIErrorMiddleware(lambda request: None)
+    request = RequestFactory().get("/boom")
+    response = middleware.process_exception(request, FlashAPIError("NOT_FOUND", "Note not found"))
+    assert (response.status_code, response["Content-Type"]) == (404, "application/problem+json")
+    assert middleware.process_exception(request, ValueError()) is None

@@ -228,6 +228,41 @@ Available types for `body` and `params`: `str`, `int`, `float`, `bool`, `array`,
 
 ---
 
+## Writing from your own code: FlashOperations
+
+A custom route that writes straight to the database skips everything FlashAPI does around a write. Write through `FlashOperations` and you keep it: audit trail, webhooks, real-time events, cache eviction, soft delete, and the tenant or owner scope of the caller.
+
+```python
+flash = FlashAPI(models=[Order, Product], engine=engine)
+ops = flash.operations                    # Flask: the value returned by register_models()
+                                          # Django: from flashapi.django import get_operations
+
+@flash.post("/checkout")
+async def checkout(request: Request):
+    user = auth.authenticate(request)
+    order = ops.create(
+        Order, await request.json(),
+        user=user,                        # the scope of this caller
+        set={"status": "PENDING"},        # what clients may not send
+    )
+    return {"id": order["id"]}
+```
+
+| Method | Returns |
+|--------|---------|
+| `ops.list(Model, user=, page=, size=, filters=, sort=, search=, deleted=)` | `Page(items, total, page, size)` |
+| `ops.find(Model, id, user=)` | the record, or `None` |
+| `ops.create(Model, data, user=, set=)` | the new record |
+| `ops.update(Model, id, data, user=, set=)` | the updated record |
+| `ops.delete(Model, id, user=)` / `ops.restore(Model, id, user=)` | nothing |
+| `ops.history(Model, id, user=)` | the audit entries |
+
+- **Who is the caller.** Pass `user=` on a route: the model's tenant or owner scope applies, and the audit trail names the user. Leave it out in a job: nothing is restricted.
+- **Permissions are yours.** `FlashOperations` does not check `access=`. On a route, decide who may call it.
+- **What `data` may contain.** The same as a request body: read-only and hidden fields are ignored. Put what only your code may write in `set`.
+- **Errors.** A refusal raises `FlashAPIError` with a stable `code` (`NOT_FOUND`, `UNKNOWN_REFERENCE`, `VALIDATION_FAILED`, `ACCESS_DENIED`). Raised out of a FastAPI or Flask route, it becomes a [problem document](errors.md). On Django, add `flashapi.adapters.django.FlashAPIErrorMiddleware` to `MIDDLEWARE`.
+- **Real-time events** are sent to the WebSocket subscribers allowed to see the record, as for a generated route.
+
 ## Adding custom endpoints (Django)
 
 ```python

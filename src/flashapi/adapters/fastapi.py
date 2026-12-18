@@ -10,6 +10,7 @@ from pydantic import BaseModel, create_model
 
 from flashapi.core.access import MAX_BULK_ITEMS, Access, queryable_fields, same_origin
 from flashapi.core.effects import record_write
+from flashapi.core.operations import FlashAPIError, FlashOperations
 from flashapi.core.problem import MEDIA_TYPE, problem
 from flashapi.core.relations import find_expandable_fields, resolve_relations
 from flashapi.core.response import create_item_response, create_list_response
@@ -160,6 +161,12 @@ class FlashAPI:
         self._auth_backend = auth_backend
         self._access = Access(auth_backend, trusted_origins)
         self._trusted_origins = trusted_origins
+        self._operations = FlashOperations(
+            self._access, audit=self._audit, webhook=self._webhook, metrics=self._metrics,
+            broadcast=self._schedule_broadcast,
+        )
+        self._loop = None  # the event loop of the server, known once a WebSocket connects
+        self._tasks: set = set()
 
         for model_entry in models:
             self._prepare_model(model_entry)
@@ -211,8 +218,34 @@ class FlashAPI:
         schema.cache_ttl = wrapper.cache_ttl
         storage = CachedStorage(storage, schema.cache_ttl)
         self._access.register(schema, storage)
+        self._operations.register(schema, wrapper.model_class)
         self._storages[schema.plural] = storage
         self._schemas.append(schema)
+
+    @property
+    def operations(self) -> FlashOperations:
+        """Read and write the models from your own code, with what the generated routes do."""
+        return self._operations
+
+    def _schedule_broadcast(self, schema: ModelSchema, action: str, record: dict) -> None:
+        """Operations are synchronous, the connections are not: hand the event to the server's loop."""
+        import asyncio
+
+        from flashapi.features.websocket import EVENT_MAP, broadcast_event_async
+
+        event_type = EVENT_MAP.get(action)
+        if not event_type:
+            return
+        event = broadcast_event_async(schema.name, event_type, **self._access.event(schema, action, record))
+        try:
+            task = asyncio.get_running_loop().create_task(event)
+            self._tasks.add(task)  # a task nobody holds can be collected before it runs
+            task.add_done_callback(self._tasks.discard)
+        except RuntimeError:
+            if self._loop is None:  # no WebSocket has ever connected: nobody is listening
+                asyncio.run(event)
+            else:
+                asyncio.run_coroutine_threadsafe(event, self._loop)
 
     def _add_error_handlers(self) -> None:
         """Validation, unknown routes and crashes of the API are problems too. Other routes keep FastAPI's."""
@@ -245,6 +278,10 @@ class FlashAPI:
             code = {405: "OPERATION_NOT_ALLOWED"}.get(exc.status_code)
             return _problem(request, str(exc.detail), exc.status_code, code)
 
+        @self._app.exception_handler(FlashAPIError)
+        async def refused_by_operations(request: Request, exc: FlashAPIError):
+            return _problem(request, exc.message, exc.status, exc.code, **exc.extra)
+
         @self._app.exception_handler(Exception)
         async def crashed(request: Request, exc: Exception):
             if not mine(request):
@@ -272,6 +309,7 @@ class FlashAPI:
             return metrics.get_metrics(webhook)
 
     def _add_websocket_route(self) -> None:
+        import asyncio
         import json
 
         from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -302,6 +340,7 @@ class FlashAPI:
                 await websocket.close(code=1008)
                 return
             await websocket.accept()
+            self._loop = asyncio.get_running_loop()
             hub = get_hub()
             conn = _FastAPIConnection(websocket)
             try:
