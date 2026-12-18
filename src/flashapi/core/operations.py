@@ -11,14 +11,17 @@ limits of a request body (read-only fields are ignored); what only the applicati
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import wraps
 from typing import Any
 
 from flashapi.core.access import Access, queryable_fields
 from flashapi.core.effects import record_write
-from flashapi.core.visibility import filter_input, missing_fields
+from flashapi.core.response import create_list_response
+from flashapi.core.schema import FlashAPIConfigError
+from flashapi.core.visibility import filter_input, filter_response, missing_fields
 from flashapi.features import apply_filters, apply_search, apply_sorting, paginate
 
-_STATUS = {"NOT_FOUND": 404, "ACCESS_DENIED": 403, "UNKNOWN_REFERENCE": 400, "VALIDATION_FAILED": 400}
+_STATUS = {"AUTHENTICATION_REQUIRED": 401, "NOT_FOUND": 404, "ACCESS_DENIED": 403, "UNKNOWN_REFERENCE": 400, "VALIDATION_FAILED": 400}
 
 
 class FlashAPIError(Exception):
@@ -27,6 +30,15 @@ class FlashAPIError(Exception):
     def __init__(self, code: str, message: str, **extra: Any) -> None:
         super().__init__(message)
         self.code, self.message, self.status, self.extra = code, message, _STATUS[code], extra
+
+
+class Record(dict):
+    """A record read or written by FlashOperations. A route that returns one shows it as the generated
+    routes do, without its hidden and write-only fields. The application itself sees every field."""
+
+    def __init__(self, data: dict, schema) -> None:
+        super().__init__(data)
+        self.schema = schema
 
 
 @dataclass
@@ -54,7 +66,8 @@ class FlashOperations:
 
     def find(self, entity, id, *, user=None) -> dict | None:
         schema, role = self._resolve(entity, user)
-        return self._access.readable(user, role, schema, id, schema.lookup_field)
+        record = self._access.readable(user, role, schema, id, schema.lookup_field)
+        return None if record is None else Record(record, schema)
 
     def list(self, entity, *, user=None, page: int = 0, size: int = 20, filters: dict | None = None,
              sort: str | None = None, search: str | None = None, deleted: bool = False) -> Page:
@@ -67,7 +80,7 @@ class FlashOperations:
         fields = queryable_fields(schema)
         items = apply_sorting(apply_search(apply_filters(items, filters or {}, fields), search, fields), sort, fields)
         page_items, total = paginate(items, page, size)
-        return Page(page_items, total, page, size)
+        return Page([Record(i, schema) for i in page_items], total, page, size)
 
     def history(self, entity, id, *, user=None) -> list[dict]:
         schema, role = self._resolve(entity, user)
@@ -87,7 +100,7 @@ class FlashOperations:
         self._check(user, role, schema, data, creating=True)
         item = self._access.storages[schema.plural].create(schema.plural, data)
         self._done("CREATE", schema, item, user)
-        return item
+        return Record(item, schema)
 
     def update(self, entity, id, data: dict, *, user=None, set: dict | None = None) -> dict:
         schema, role = self._resolve(entity, user)
@@ -101,7 +114,7 @@ class FlashOperations:
         if item is None:
             raise _not_found(schema)
         self._done("UPDATE", schema, item, user, old=old)
-        return item
+        return Record(item, schema)
 
     def delete(self, entity, id, *, user=None) -> None:
         schema, role = self._resolve(entity, user)
@@ -120,6 +133,92 @@ class FlashOperations:
         if record is None or not storage.restore(schema.plural, id, lookup_field=schema.lookup_field):
             raise _not_found(schema)
         self._broadcast(schema, "RESTORE", record)
+
+    # -- your own routes ---------------------------------------------------
+
+    def check_route(self, entity, operation: str, id: str, path_variables: list[str]) -> None:
+        """At startup: a route that changes an owner's record must say which one."""
+        schema = self._resolve(entity, None)[0]
+        if schema.scope in ("owner", "both") and operation in ("update", "delete") and id and id not in path_variables:
+            msg = (
+                f'Route for {schema.name} "{operation}": the owner of the record cannot be checked, '
+                f'there is no {{{id}}} in its path. Name it with id="...", or id="" and check the owner yourself.'
+            )
+            raise FlashAPIConfigError(msg)
+
+    def guard(self, request, entity, operation: str, record_id, *, expects_id: bool = True):
+        """The rules of the model on a route of your own. Returns the caller, or raises FlashAPIError."""
+        schema = self._resolve(entity, None)[0]
+        user, role, status = self._access.authorize(request, schema, operation)
+        if status:
+            code, message = {
+                401: ("AUTHENTICATION_REQUIRED", "Authentication required"), 403: ("ACCESS_DENIED", "Forbidden"),
+            }[status]
+            raise FlashAPIError(code, message)
+        auth = self._access.auth
+        if user is None and auth is not None:
+            user = auth.authenticate(request)  # a public model still tells the method who is calling
+        if operation in ("update", "delete") and expects_id:
+            if record_id is None:
+                raise FlashAPIConfigError(f"{schema.name}: the route has no record to check the owner of")
+            if schema.lookup_field == "id":
+                try:
+                    record_id = int(record_id)
+                except (TypeError, ValueError):
+                    pass
+            if self._access.readable(user, role, schema, record_id, schema.lookup_field) is None:
+                raise _not_found(schema)
+        return user
+
+    def present(self, value):
+        """What a route returns, with the records shown as the generated routes show them."""
+        if isinstance(value, Record):
+            return filter_response(value, value.schema)
+        if isinstance(value, Page):
+            items = [self.present(item) for item in value.items]
+            return create_list_response(items, value.total, value.page, value.size)
+        if isinstance(value, (list, tuple)) and any(isinstance(v, Record) for v in value):
+            return [self.present(item) for item in value]
+        return value
+
+    def route(self, entity, operation: str, *, id: str = "id"):
+        """Decorator for a Flask or Django view: the rules of `entity` for `operation`.
+
+        The caller is `g.flash_user` (Flask) or `request.flash_user` (Django).
+        """
+        def decorator(view):
+            @wraps(view)
+            def guarded(*args, **kwargs):
+                django = bool(args) and hasattr(args[0], "META")
+                if django:
+                    request = args[0]
+                else:
+                    from flask import g, request
+                try:
+                    user = self.guard(request, entity, operation, kwargs.get(id) if id else None, expects_id=bool(id))
+                    if django:
+                        request.flash_user = user
+                    else:
+                        g.flash_user = user
+                    result = view(*args, **kwargs)
+                except FlashAPIError as refused:
+                    if not django:
+                        raise
+                    from flashapi.adapters.django import _problem
+
+                    return _problem(request, refused.message, refused.status, refused.code, **refused.extra)
+                if isinstance(result, tuple) and result:
+                    return (self.present(result[0]), *result[1:])
+                result = self.present(result)
+                if django and isinstance(result, (dict, list)):
+                    from django.http import JsonResponse
+
+                    return JsonResponse(result, safe=False)
+                return result
+
+            return guarded
+
+        return decorator
 
     # -- internals ---------------------------------------------------------
 

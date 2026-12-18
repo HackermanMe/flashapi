@@ -263,6 +263,38 @@ async def checkout(request: Request):
 - **Errors.** A refusal raises `FlashAPIError` with a stable `code` (`NOT_FOUND`, `UNKNOWN_REFERENCE`, `VALIDATION_FAILED`, `ACCESS_DENIED`). Raised out of a FastAPI or Flask route, it becomes a [problem document](errors.md). On Django, add `flashapi.adapters.django.FlashAPIErrorMiddleware` to `MIDDLEWARE`.
 - **Real-time events** are sent to the WebSocket subscribers allowed to see the record, as for a generated route.
 
+## A route of your own with the rules of a model
+
+A custom route knows nothing about your models. Give it `entity` and `operation` and it gets what the generated routes get:
+
+```python
+# FastAPI
+@flash.post("/orders/{id}/ship", entity=Order, operation="ship")
+async def ship(id: int, request: Request):
+    return flash.operations.update(Order, id, {}, user=request.state.flash_user, set={"status": "SHIPPED"})
+
+# Flask                                      # Django
+@app.post("/orders/<int:id>/ship")           @csrf_exempt
+@ops.route(Order, "ship")                    @ops.route(Order, "ship")
+def ship(id):                                def ship(request, id):
+    return ops.update(Order, id, {},             return ops.update(Order, id, {}, user=request.flash_user,
+        user=g.flash_user,                           set={"status": "SHIPPED"})
+        set={"status": "SHIPPED"})
+```
+
+Before your function runs, FlashAPI:
+
+- checks the permission of `operation` in the model's `access=`. It can be an operation the model does not generate (`"ship"`): put it in the `access` dict, `access={"update": "staff", "ship": "admin"}`;
+- finds the tenant or owner scope of the caller, and hands the caller to you as `request.state.flash_user` (FastAPI), `g.flash_user` (Flask) or `request.flash_user` (Django);
+- for `update` and `delete`, checks that the record named by the path variable `id` is in the caller's scope, else answers `404`. Use `id="orderId"` for another name, or `id=""` when the route changes no record in particular: your function must then check the owner itself. An owner-scoped route that has no `{id}` to check stops the application at startup (FastAPI) or answers `500` (Flask and Django).
+
+What it answers:
+
+- A refusal is a [problem document](errors.md), with the right `code` (`AUTHENTICATION_REQUIRED`, `ACCESS_DENIED`, `NOT_FOUND`).
+- A record returned by `FlashOperations` (alone, in a list or in a `Page`) is shown as the generated routes show it, without its hidden and write-only fields. Anything else you return, a dict of your own for instance, is sent as it is.
+
+The rate limit of the application already covers these routes. A route without `entity` is left alone, as before.
+
 ## Adding custom endpoints (Django)
 
 ```python

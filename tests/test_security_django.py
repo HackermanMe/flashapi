@@ -19,9 +19,10 @@ if not settings.configured:
 from django.db import connection, models
 from django.test import Client
 from django.urls import include, path
+from django.views.decorators.csrf import csrf_exempt
 
 from flashapi import Model
-from flashapi.adapters.django import FlashAPIRateLimitMiddleware, generate_urls
+from flashapi.adapters.django import FlashAPIRateLimitMiddleware, generate_urls, get_operations
 from flashapi.features.auth import AuthBackend
 from flashapi.features.health import get_health_check
 
@@ -46,11 +47,22 @@ class Auth(AuthBackend):
         return user.split("@")[1] or None
 
 
-urlpatterns = [path("api/", include(generate_urls(
-    [Model(Note, access="authenticated", scope="tenant", tenant_field="tenant", soft_delete=True, cache=True)],
+_urls = generate_urls(
+    [Model(Note, access={"read": "authenticated", "update": "authenticated", "touch": "admin"},
+           scope="tenant", tenant_field="tenant", soft_delete=True, cache=True)],
     auth_backend=Auth(),
     idempotency=True,
-)))]
+)
+
+
+@csrf_exempt
+@get_operations().route(Note, "touch")
+def touch(request, note_id):
+    note = get_operations().update(Note, note_id, {}, user=request.flash_user, set={"text": "touched"})
+    return note  # a record: shown without its hidden fields
+
+
+urlpatterns = [path("api/", include(_urls)), path("touch/<int:note_id>/", touch)]
 get_health_check()._checks.pop("database", None)  # a global registry: keep it out of the other tests
 
 A = {"x-user": "ann@acme"}
@@ -208,3 +220,12 @@ def test_the_django_middleware_turns_an_operations_error_into_a_problem():
     response = middleware.process_exception(request, FlashAPIError("NOT_FOUND", "Note not found"))
     assert (response.status_code, response["Content-Type"]) == (404, "application/problem+json")
     assert middleware.process_exception(request, ValueError()) is None
+
+
+def test_a_view_with_the_rules_of_a_model(api):
+    client, note = api
+    assert client.post(f"/touch/{note}/").json()["code"] == "AUTHENTICATION_REQUIRED"
+    assert client.post(f"/touch/{note}/", headers=A).json()["code"] == "ACCESS_DENIED"
+    root = {"x-user": "root@acme"}
+    done = client.post(f"/touch/{note}/", headers=root)
+    assert (done.status_code, done.json()["text"]) == (200, "touched")

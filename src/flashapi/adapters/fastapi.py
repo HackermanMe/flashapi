@@ -259,7 +259,8 @@ class FlashAPI:
         prefix = self._base_path + "/"
 
         def mine(request: Request) -> bool:
-            return request.url.path.startswith(prefix)
+            # the API itself, and the routes of your own that carry the rules of a model
+            return request.url.path.startswith(prefix) or getattr(request.scope.get("endpoint"), "_flash_route", False)
 
         @self._app.exception_handler(RequestValidationError)
         async def invalid(request: Request, exc: RequestValidationError):
@@ -992,35 +993,61 @@ class FlashAPI:
 
         return expanded_items
 
-    def get(self, path: str, *, tag: str = "Custom", summary: str = "", **kwargs):
+    def _custom(self, method: str, path: str, tag: str, summary: str, entity, operation, id: str, kwargs: dict):
+        """A route of your own. With `entity`, the rules of that model apply to it: see _with_rules."""
         def decorator(func):
-            self._app.get(path, tags=[tag], summary=summary or f"GET {path}", **kwargs)(func)
+            handler = func
+            if entity is not None:
+                handler = self._with_rules(func, path, entity, operation, id, kwargs)
+            getattr(self._app, method)(path, tags=[tag], summary=summary or f"{method.upper()} {path}", **kwargs)(handler)
             return func
         return decorator
 
-    def post(self, path: str, *, tag: str = "Custom", summary: str = "", **kwargs):
-        def decorator(func):
-            self._app.post(path, tags=[tag], summary=summary or f"POST {path}", **kwargs)(func)
-            return func
-        return decorator
+    def _with_rules(self, func, path: str, entity, operation: str | None, id: str, kwargs: dict):
+        """Before the route: the permission of `operation`, the tenant or owner scope, and for an update
+        or a delete the record named by the path variable `id`. The caller is request.state.flash_user.
+        After it: the records you return are shown without their hidden fields."""
+        import re
+        from functools import wraps
+        from inspect import iscoroutinefunction
 
-    def put(self, path: str, *, tag: str = "Custom", summary: str = "", **kwargs):
-        def decorator(func):
-            self._app.put(path, tags=[tag], summary=summary or f"PUT {path}", **kwargs)(func)
-            return func
-        return decorator
+        from fastapi import Depends
 
-    def delete(self, path: str, *, tag: str = "Custom", summary: str = "", **kwargs):
-        def decorator(func):
-            self._app.delete(path, tags=[tag], summary=summary or f"DELETE {path}", **kwargs)(func)
-            return func
-        return decorator
+        if not operation:
+            raise ValueError("operation is required with entity")
+        operations = self._operations
+        operations.check_route(entity, operation, id, re.findall(r"{(\w+)(?::\w+)?}", path))
 
-    def patch(self, path: str, *, tag: str = "Custom", summary: str = "", **kwargs):
-        def decorator(func):
-            self._app.patch(path, tags=[tag], summary=summary or f"PATCH {path}", **kwargs)(func)
-            return func
-        return decorator
+        async def rules(request: Request) -> None:
+            record_id = request.path_params.get(id) if id else None
+            request.state.flash_user = operations.guard(request, entity, operation, record_id, expects_id=bool(id))
+
+        kwargs["dependencies"] = [*kwargs.get("dependencies", []), Depends(rules)]
+        if iscoroutinefunction(func):
+            @wraps(func)
+            async def wrapper(*args, **kw):
+                return operations.present(await func(*args, **kw))
+        else:
+            @wraps(func)
+            def wrapper(*args, **kw):
+                return operations.present(func(*args, **kw))
+        wrapper._flash_route = True
+        return wrapper
+
+    def get(self, path: str, *, tag: str = "Custom", summary: str = "", entity=None, operation=None, id: str = "id", **kwargs):
+        return self._custom("get", path, tag, summary, entity, operation, id, kwargs)
+
+    def post(self, path: str, *, tag: str = "Custom", summary: str = "", entity=None, operation=None, id: str = "id", **kwargs):
+        return self._custom("post", path, tag, summary, entity, operation, id, kwargs)
+
+    def put(self, path: str, *, tag: str = "Custom", summary: str = "", entity=None, operation=None, id: str = "id", **kwargs):
+        return self._custom("put", path, tag, summary, entity, operation, id, kwargs)
+
+    def delete(self, path: str, *, tag: str = "Custom", summary: str = "", entity=None, operation=None, id: str = "id", **kwargs):
+        return self._custom("delete", path, tag, summary, entity, operation, id, kwargs)
+
+    def patch(self, path: str, *, tag: str = "Custom", summary: str = "", entity=None, operation=None, id: str = "id", **kwargs):
+        return self._custom("patch", path, tag, summary, entity, operation, id, kwargs)
 
     @property
     def app(self):
