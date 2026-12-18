@@ -261,11 +261,11 @@ Custom roles are not part of the hierarchy — only `"admin"` gets automatic byp
 
 ### HTTP responses
 
-| Situation | Status | Body |
+| Situation | Status | `code` (see [errors.md](errors.md)) |
 |-----------|--------|------|
-| No auth header + protected resource | 401 | `{"error": "Authentication required", "status": 401}` |
-| Valid auth but insufficient role | 403 | `{"error": "Forbidden", "status": 403}` |
-| Valid auth but item belongs to another tenant | 404 | `{"error": "Not found", "status": 404}` |
+| No auth header + protected resource | 401 | `AUTHENTICATION_REQUIRED` |
+| Valid auth but insufficient role | 403 | `ACCESS_DENIED` |
+| Valid auth but item belongs to another tenant | 404 | `NOT_FOUND` |
 
 Cross-tenant violations return **404** (not 403) to avoid leaking information about existence.
 

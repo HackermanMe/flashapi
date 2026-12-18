@@ -71,7 +71,8 @@ def test_a_repeated_write_is_executed_once(framework, store, tmp_path):
 def test_a_key_reused_for_another_request_is_refused(framework, tmp_path):
     send = build(framework, str(tmp_path / "o.db"), idempotency=True)
     send("POST", "/api/orders", json={"label": "a"})
-    assert send("POST", "/api/orders", json={"label": "b"})[0] == 422
+    status, body, _ = send("POST", "/api/orders", json={"label": "b"})
+    assert (status, body["code"]) == (422, "IDEMPOTENCY_CONFLICT")
     assert count(send) == 1
 
 
@@ -100,7 +101,8 @@ def test_a_request_still_running_is_not_executed_twice(framework, tmp_path):
 
     send = build(framework, str(tmp_path / "o.db"), idempotency=Busy())
     send("POST", "/api/orders", json={"label": "a"})
-    assert send("POST", "/api/orders", json={"label": "a"})[0] == 409
+    status, body, _ = send("POST", "/api/orders", json={"label": "a"})
+    assert (status, body["code"]) == (409, "IDEMPOTENCY_IN_PROGRESS")
     assert count(send) == 1
 
 

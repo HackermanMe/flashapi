@@ -1,3 +1,4 @@
+import logging
 import uuid
 from collections.abc import Callable
 from datetime import date, datetime, time
@@ -9,8 +10,9 @@ from pydantic import BaseModel, create_model
 
 from flashapi.core.access import MAX_BULK_ITEMS, Access, queryable_fields, same_origin
 from flashapi.core.effects import record_write
+from flashapi.core.problem import MEDIA_TYPE, problem
 from flashapi.core.relations import find_expandable_fields, resolve_relations
-from flashapi.core.response import create_error_response, create_item_response, create_list_response
+from flashapi.core.response import create_item_response, create_list_response
 from flashapi.core.schema import FieldType, Model, ModelSchema
 from flashapi.core.visibility import export_fields, filter_response, select_fields, writable_fields
 from flashapi.features import apply_filters, apply_search, apply_sorting, paginate
@@ -68,18 +70,26 @@ def _build_pydantic_model(schema: ModelSchema, *, all_optional: bool = False) ->
     return create_model(f"{schema.name}{suffix}", **fields)
 
 
-def _refused(status: int) -> JSONResponse:
-    message = {401: "Authentication required", 403: "Forbidden", 404: "Not found"}[status]
-    return JSONResponse(status_code=status, content=create_error_response(message, status))
+def _problem(request: Request, message: str, status: int, code: str | None = None, **extra) -> JSONResponse:
+    body = problem(message, status, code, instance=request.url.path, headers=request.headers, **extra)
+    return JSONResponse(status_code=status, content=body, media_type=MEDIA_TYPE)
 
 
-def _bad_reference() -> JSONResponse:
-    return JSONResponse(status_code=400, content=create_error_response("Unknown reference", 400))
+def _refused(request: Request, status: int) -> JSONResponse:
+    message, code = {
+        401: ("Authentication required", "AUTHENTICATION_REQUIRED"),
+        403: ("Forbidden", "ACCESS_DENIED"),
+        404: ("Not found", "NOT_FOUND"),
+    }[status]
+    return _problem(request, message, status, code)
 
 
-def _too_many() -> JSONResponse:
-    message = f"At most {MAX_BULK_ITEMS} items per request"
-    return JSONResponse(status_code=400, content=create_error_response(message, 400))
+def _bad_reference(request: Request) -> JSONResponse:
+    return _problem(request, "Unknown reference", 400, "UNKNOWN_REFERENCE")
+
+
+def _too_many(request: Request) -> JSONResponse:
+    return _problem(request, f"At most {MAX_BULK_ITEMS} items per request", 413, "TOO_MANY_ITEMS")
 
 
 class FlashAPI:
@@ -168,6 +178,7 @@ class FlashAPI:
             self._create_routes(schema)
 
         self._register_relations()
+        self._add_error_handlers()
         self._add_dashboard_routes()
         self._add_websocket_route()
         self._add_api_root()
@@ -203,6 +214,45 @@ class FlashAPI:
         self._storages[schema.plural] = storage
         self._schemas.append(schema)
 
+    def _add_error_handlers(self) -> None:
+        """Validation, unknown routes and crashes of the API are problems too. Other routes keep FastAPI's."""
+        from fastapi.exception_handlers import (
+            http_exception_handler,
+            request_validation_exception_handler,
+        )
+        from fastapi.exceptions import RequestValidationError
+        from starlette.exceptions import HTTPException
+
+        prefix = self._base_path + "/"
+
+        def mine(request: Request) -> bool:
+            return request.url.path.startswith(prefix)
+
+        @self._app.exception_handler(RequestValidationError)
+        async def invalid(request: Request, exc: RequestValidationError):
+            if not mine(request):
+                return await request_validation_exception_handler(request, exc)
+            details = [
+                {"field": ".".join(str(part) for part in e["loc"][1:]) or str(e["loc"][0]), "message": e["msg"]}
+                for e in exc.errors()
+            ]
+            return _problem(request, "Validation failed", 400, "VALIDATION_FAILED", details=details)
+
+        @self._app.exception_handler(HTTPException)
+        async def refused(request: Request, exc: HTTPException):
+            if not mine(request):
+                return await http_exception_handler(request, exc)
+            code = {405: "OPERATION_NOT_ALLOWED"}.get(exc.status_code)
+            return _problem(request, str(exc.detail), exc.status_code, code)
+
+        @self._app.exception_handler(Exception)
+        async def crashed(request: Request, exc: Exception):
+            if not mine(request):
+                raise exc
+            # the cause stays in the server log, never in the answer
+            logging.getLogger("flashapi").exception("Unhandled error on %s", request.url.path, exc_info=exc)
+            return _problem(request, "Internal server error", 500, "INTERNAL_ERROR")
+
     def _add_dashboard_routes(self) -> None:
         bp = self._base_path
         metrics = self._metrics
@@ -218,7 +268,7 @@ class FlashAPI:
         async def dashboard_metrics(request: Request):
             status = access.dashboard_status(request)
             if status:
-                return _refused(status)
+                return _refused(request, status)
             return metrics.get_metrics(webhook)
 
     def _add_websocket_route(self) -> None:
@@ -367,7 +417,8 @@ class FlashAPI:
                 if not allowed:
                     return JSONResponse(
                         status_code=429,
-                        content={"error": "Rate limit exceeded", "status": 429, "retryAfter": reset},
+                        media_type=MEDIA_TYPE,
+                        content=problem("Rate limit exceeded", 429, "RATE_LIMITED", instance=request.url.path, headers=request.headers, retryAfter=reset),
                         headers={
                             "X-RateLimit-Limit": str(limiter.limit),
                             "X-RateLimit-Remaining": "0",
@@ -399,7 +450,7 @@ class FlashAPI:
     def _check_auth(self, request: Request, operation: str, schema: ModelSchema):
         """Returns (user, role, error_response). error_response is None if access granted."""
         user, role, status = self._access.authorize(request, schema, operation)
-        return user, role, _refused(status) if status else None
+        return user, role, _refused(request, status) if status else None
 
     def _get_scope_filter(self, user, role: str, schema: ModelSchema):
         """The values a record must have for this user ({} for no restriction)."""
@@ -520,17 +571,11 @@ class FlashAPI:
             lookup_id = _parse_lookup_id(item_id, lf)
             item = storage.cached_get(table, lookup_id, lookup_field=lf)
             if item is None:
-                return JSONResponse(
-                    status_code=404,
-                    content=create_error_response("Not found", 404),
-                )
+                return _problem(request, "Not found", 404, "NOT_FOUND")
 
             scope_filter = self._get_scope_filter(user, role, model_schema)
             if scope_filter and not all(item.get(k) == v for k, v in scope_filter.items()):
-                return JSONResponse(
-                    status_code=404,
-                    content=create_error_response("Not found", 404),
-                )
+                return _problem(request, "Not found", 404, "NOT_FOUND")
 
             if expand:
                 item = self._expand_items(request, [item], expand, expandable)[0]
@@ -558,10 +603,10 @@ class FlashAPI:
                 return err
 
             if audit is None:
-                return JSONResponse(status_code=404, content=create_error_response("Audit not enabled", 404))
+                return _problem(request, "Audit not enabled", 404, "FEATURE_DISABLED")
             history = access.history(user, role, _schema, item_id, audit)
             if history is None:
-                return _refused(404)
+                return _refused(request, 404)
             return {"data": history}
 
     def _add_create_route(self, table, input_fields, formatter, storage, tag, body_model, model_schema) -> None:
@@ -579,7 +624,7 @@ class FlashAPI:
             if scope_filter:
                 data.update(scope_filter)
             if not self._access.references_allowed(user, role, model_schema, data):
-                return _bad_reference()
+                return _bad_reference(request)
 
             item = storage.create(table, data)
             self._record(model_schema, "CREATE", item, user)
@@ -600,28 +645,19 @@ class FlashAPI:
             lookup_id = _parse_lookup_id(item_id, lf)
             old_item = storage.get(table, lookup_id, lookup_field=lf)
             if old_item is None:
-                return JSONResponse(
-                    status_code=404,
-                    content=create_error_response("Not found", 404),
-                )
+                return _problem(request, "Not found", 404, "NOT_FOUND")
 
             scope_filter = self._get_scope_filter(user, role, model_schema)
             if scope_filter and not all(old_item.get(k) == v for k, v in scope_filter.items()):
-                return JSONResponse(
-                    status_code=404,
-                    content=create_error_response("Not found", 404),
-                )
+                return _problem(request, "Not found", 404, "NOT_FOUND")
 
             data = {k: v for k, v in body.model_dump(exclude_unset=True).items() if k in input_fields}
             data = self._access.writable_on_update(user, role, model_schema, data)
             if not self._access.references_allowed(user, role, model_schema, data):
-                return _bad_reference()
+                return _bad_reference(request)
             item = storage.update(table, lookup_id, data, lookup_field=lf) if data else old_item
             if item is None:
-                return JSONResponse(
-                    status_code=404,
-                    content=create_error_response("Not found", 404),
-                )
+                return _problem(request, "Not found", 404, "NOT_FOUND")
             self._record(model_schema, "UPDATE", item, user, old=old_item)
             await self._broadcast(model_schema, "UPDATE", item)
             item = filter_response(item, model_schema)
@@ -645,25 +681,16 @@ class FlashAPI:
             lookup_id = _parse_lookup_id(item_id, lf)
             existing = storage.get(table, lookup_id, lookup_field=lf)
             if existing is None:
-                return JSONResponse(
-                    status_code=404,
-                    content=create_error_response("Not found", 404),
-                )
+                return _problem(request, "Not found", 404, "NOT_FOUND")
 
             if _model_schema:
                 scope_filter = self._get_scope_filter(user, role, _model_schema)
                 if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                    return JSONResponse(
-                        status_code=404,
-                        content=create_error_response("Not found", 404),
-                    )
+                    return _problem(request, "Not found", 404, "NOT_FOUND")
 
             deleted = storage.delete(table, lookup_id, soft=schema_soft_delete, lookup_field=lf)
             if not deleted:
-                return JSONResponse(
-                    status_code=404,
-                    content=create_error_response("Not found", 404),
-                )
+                return _problem(request, "Not found", 404, "NOT_FOUND")
             self._record(_model_schema, "DELETE", existing, user)
             await self._broadcast(_model_schema, "DELETE", existing)
             return None
@@ -679,10 +706,7 @@ class FlashAPI:
 
             fmt = format.lower()
             if fmt not in EXPORTERS:
-                return JSONResponse(
-                    status_code=400,
-                    content=create_error_response(f"Unsupported format: {fmt}. Use csv, xlsx, or pdf", 400),
-                )
+                return _problem(request, f"Unsupported format: {fmt}. Use csv, xlsx, or pdf", 400, "FORMAT_UNAVAILABLE")
             items = storage.list_all(table)
 
             scope_filter = self._get_scope_filter(user, role, model_schema)
@@ -693,18 +717,13 @@ class FlashAPI:
             if fields:
                 export_cols = [f for f in fields.split(",") if f in all_fields]
                 if not export_cols:
-                    return JSONResponse(
-                        status_code=400,
-                        content=create_error_response(f"No valid fields. Available: {', '.join(all_fields)}", 400),
-                    )
+                    return _problem(request, f"No valid fields. Available: {', '.join(all_fields)}", 400, "INVALID_PARAMETER")
             else:
                 export_cols = all_fields
             try:
                 content = EXPORTERS[fmt](items, export_cols)
             except ImportError as e:
-                return JSONResponse(
-                    content=create_error_response(str(e), 400), status_code=400,
-                )
+                return _problem(request, str(e), 400, "FORMAT_UNAVAILABLE")
             return Response(
                 content=content,
                 media_type=CONTENT_TYPES[fmt],
@@ -722,12 +741,9 @@ class FlashAPI:
 
             body = await request.json()
             if not isinstance(body, list):
-                return JSONResponse(
-                    status_code=400,
-                    content=create_error_response("Request body must be a JSON array", 400),
-                )
+                return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
             if len(body) > MAX_BULK_ITEMS:
-                return _too_many()
+                return _too_many(request)
 
             scope_filter = self._get_scope_filter(user, role, model_schema)
             succeeded = 0
@@ -769,12 +785,9 @@ class FlashAPI:
 
             body = await request.json()
             if not isinstance(body, list):
-                return JSONResponse(
-                    status_code=400,
-                    content=create_error_response("Request body must be a JSON array", 400),
-                )
+                return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
             if len(body) > MAX_BULK_ITEMS:
-                return _too_many()
+                return _too_many(request)
 
             scope_filter = self._get_scope_filter(user, role, model_schema)
             succeeded = 0
@@ -831,12 +844,9 @@ class FlashAPI:
 
             body = await request.json()
             if not isinstance(body, list):
-                return JSONResponse(
-                    status_code=400,
-                    content=create_error_response("Request body must be a JSON array", 400),
-                )
+                return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
             if len(body) > MAX_BULK_ITEMS:
-                return _too_many()
+                return _too_many(request)
 
             scope_filter = self._get_scope_filter(user, role, model_schema)
             succeeded = 0
@@ -882,13 +892,10 @@ class FlashAPI:
 
             lookup_id = _parse_lookup_id(item_id, lf)
             if access.may_restore(user, role, _schema, item_id, lf) is None:
-                return _refused(404)
+                return _refused(request, 404)
             restored = storage.restore(table, lookup_id, lookup_field=lf)
             if not restored:
-                return JSONResponse(
-                    status_code=404,
-                    content=create_error_response("Not found", 404),
-                )
+                return _problem(request, "Not found", 404, "NOT_FOUND")
             return None
 
     def _add_nested_list_route(self, parent_plural, child_plural, foreign_key, child_storage, formatter) -> None:
@@ -913,10 +920,7 @@ class FlashAPI:
             if err:
                 return err
             if self._access.readable(user, role, parent, parent_id) is None:
-                return JSONResponse(
-                    status_code=404,
-                    content=create_error_response("Parent not found", 404),
-                )
+                return _problem(request, "Parent not found", 404, "NOT_FOUND")
             user, role, err = self._check_auth(request, "list", child)
             if err:
                 return err

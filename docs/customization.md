@@ -274,7 +274,7 @@ Model(Curriculum, plural="curricula")
 {"data": {"id": 1, "name": "..."}}
 
 // Error response
-{"error": "Not found", "status": 404}
+{"type": "about:blank", "title": "Not Found", "status": 404, "detail": "Not found", "code": "NOT_FOUND", "error": "Not found"}  // application/problem+json, see errors.md
 ```
 
 ### Custom formatter function

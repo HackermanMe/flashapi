@@ -95,7 +95,7 @@ def test_dashboard_and_bulk_limits(api):
     assert client.get("/api/dashboard/metrics.json").status_code == 401
     assert client.get("/api/dashboard/metrics.json", headers=A).status_code == 403
     many = [{"text": "x"}] * 1001
-    assert client.post("/api/notes/bulk/", many, content_type="application/json", headers=A).status_code == 400
+    assert client.post("/api/notes/bulk/", many, content_type="application/json", headers=A).status_code == 413
     assert client.get("/api/notes/", headers={"x-user": "eve@"}).status_code == 403
 
 
@@ -169,3 +169,13 @@ def test_the_django_middleware_reads_the_key_and_keeps_senders_apart():
     assert post("ann").content == post("ann").content
     assert post("bob").content != post("ann").content
     assert len(calls) == 2
+
+
+def test_errors_are_problem_documents(api):
+    client, _ = api
+    response = client.get("/api/notes/999/", headers=A)
+    body = response.json()
+    assert response["Content-Type"] == "application/problem+json"
+    assert (body["code"], body["status"], body["instance"]) == ("NOT_FOUND", 404, "/api/notes/999/")
+    refused = client.post("/api/notes/", {}, content_type="application/json", headers=A)
+    assert (refused.status_code, refused.json()["code"]) == (400, "VALIDATION_FAILED")

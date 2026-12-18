@@ -141,7 +141,7 @@ All responses follow a consistent format:
 {"data": {"id": 1, "name": "Laptop", "price": 999.99}}
 
 // Error
-{"error": "Not found", "status": 404}
+{"type": "about:blank", "title": "Not Found", "status": 404, "detail": "Not found", "code": "NOT_FOUND", "error": "Not found"}  // application/problem+json, see docs/errors.md
 ```
 
 ---

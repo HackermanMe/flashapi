@@ -19,6 +19,8 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from flashapi.core.problem import MEDIA_TYPE, problem
+
 PENDING = 0  # response_status of a request that has not answered yet
 TTL_SECONDS = 86400
 _UNSAFE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
@@ -273,9 +275,9 @@ class Idempotency:
         if stored is None:
             return None, (key, method, path, body_hash)
         if check_idempotency_conflict(stored, method, path, body_hash):
-            return _problem(422, "Idempotency key reused with a different request"), None
+            return _problem(request, path, 422, "Idempotency key reused with a different request", "IDEMPOTENCY_CONFLICT"), None
         if stored.response_status == PENDING:
-            return _problem(409, "A request with this Idempotency-Key is still running"), None
+            return _problem(request, path, 409, "A request with this Idempotency-Key is still running", "IDEMPOTENCY_IN_PROGRESS"), None
         headers = {**stored.response_headers, "Idempotency-Replay": "true"}
         return (stored.response_status, stored.response_body, headers), None
 
@@ -301,9 +303,9 @@ class Idempotency:
         return compute_body_hash(json.dumps([raw_key, user is None, *map(str, sender)]))
 
 
-def _problem(status: int, message: str) -> tuple[int, str, dict[str, str]]:
-    body = json.dumps({"error": message, "status": status})
-    return status, body, {"Content-Type": "application/json"}
+def _problem(request, path: str, status: int, message: str, code: str) -> tuple[int, str, dict[str, str]]:
+    body = problem(message, status, code, instance=path.split("?")[0], headers=request.headers)
+    return status, json.dumps(body), {"Content-Type": MEDIA_TYPE}
 
 
 class IdempotencyMiddleware:

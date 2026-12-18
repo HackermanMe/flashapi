@@ -135,9 +135,9 @@ Response (200):
 
 ### Error Response
 
-All errors follow the same format:
+All errors are problem documents (RFC 9457, `application/problem+json`). See [errors.md](errors.md).
 ```json
-{"error": "Not found", "status": 404}
+{"type": "about:blank", "title": "Not Found", "status": 404, "detail": "Not found", "code": "NOT_FOUND", "error": "Not found"}
 ```
 
 ### Delete (DELETE)
@@ -567,7 +567,7 @@ X-RateLimit-Reset: 45
 ### When exceeded (429)
 
 ```json
-{"error": "Rate limit exceeded", "status": 429, "retryAfter": 45}
+{"type": "about:blank", "title": "Too Many Requests", "status": 429, "detail": "Rate limit exceeded", "code": "RATE_LIMITED", "retryAfter": 45, "error": "Rate limit exceeded"}
 ```
 
 | Parameter | Default | Description |

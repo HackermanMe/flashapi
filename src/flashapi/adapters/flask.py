@@ -9,10 +9,17 @@ from flashapi.core.custom_routes import (
     discover_flask_views,
 )
 from flashapi.core.effects import record_write
+from flashapi.core.problem import MEDIA_TYPE, problem
 from flashapi.core.relations import find_expandable_fields, resolve_relations
-from flashapi.core.response import create_error_response, create_item_response, create_list_response
+from flashapi.core.response import create_item_response, create_list_response
 from flashapi.core.schema import Model, ModelSchema
-from flashapi.core.visibility import export_fields, filter_response, select_fields, writable_fields
+from flashapi.core.visibility import (
+    export_fields,
+    filter_response,
+    missing_fields,
+    select_fields,
+    writable_fields,
+)
 from flashapi.docs.openapi import generate_openapi_schema, get_swagger_html
 from flashapi.features import apply_filters, apply_search, apply_sorting, paginate
 from flashapi.features.health import get_health_check
@@ -159,6 +166,7 @@ def register_models(
     _add_api_root_route(blueprint, all_schemas, base_path, docs)
     _add_health_routes(app, session_factory)
 
+    _add_error_handlers(app, base_path)
     app.register_blueprint(blueprint)
 
 
@@ -242,15 +250,14 @@ def _add_api_root_route(blueprint, schemas: list[ModelSchema], base_path: str, d
 
 
 def _add_rate_limit_middleware(app, rate_limiter) -> None:
-    from flask import g, jsonify, request
+    from flask import g, request
 
     @app.before_request
     def _check_rate_limit():
         client_ip = request.remote_addr or "unknown"
         allowed, remaining, reset = rate_limiter.check(client_ip)
         if not allowed:
-            response = jsonify({"error": "Rate limit exceeded", "status": 429, "retryAfter": reset})
-            response.status_code = 429
+            response = _problem("Rate limit exceeded", 429, "RATE_LIMITED", retryAfter=reset)
             response.headers["X-RateLimit-Limit"] = str(rate_limiter.limit)
             response.headers["X-RateLimit-Remaining"] = "0"
             response.headers["X-RateLimit-Reset"] = str(reset)
@@ -296,24 +303,55 @@ def _add_idempotency_hooks(app, guard: Idempotency, base_path: str) -> None:
             guard.finish(ticket, 500, "")
 
 
-def _refused(status: int):
-    from flask import jsonify
+def _add_error_handlers(app, base_path: str) -> None:
+    """Unknown routes, wrong methods and crashes of the API are problems too. Other routes keep Flask's."""
+    import logging
 
-    message = {401: "Authentication required", 403: "Forbidden", 404: "Not found"}[status]
-    return jsonify(create_error_response(message, status)), status
+    from flask import request
+    from werkzeug.exceptions import HTTPException
+
+    def mine() -> bool:
+        return request.path.startswith(base_path + "/")
+
+    @app.errorhandler(HTTPException)
+    def refused(error):
+        if not mine():
+            return error
+        code = {405: "OPERATION_NOT_ALLOWED"}.get(error.code)
+        return _problem(error.description or error.name, error.code, code)
+
+    @app.errorhandler(Exception)
+    def crashed(error):
+        if isinstance(error, HTTPException) or not mine():
+            raise error
+        logging.getLogger("flashapi").exception("Unhandled error on %s", request.path, exc_info=error)
+        return _problem("Internal server error", 500, "INTERNAL_ERROR")
+
+
+def _problem(message: str, status: int, code: str | None = None, **extra):
+    import json
+
+    from flask import current_app, request
+
+    body = problem(message, status, code, instance=request.path, headers=request.headers, **extra)
+    return current_app.response_class(json.dumps(body), status=status, mimetype=MEDIA_TYPE)
+
+
+def _refused(status: int):
+    message, code = {
+        401: ("Authentication required", "AUTHENTICATION_REQUIRED"),
+        403: ("Forbidden", "ACCESS_DENIED"),
+        404: ("Not found", "NOT_FOUND"),
+    }[status]
+    return _problem(message, status, code)
 
 
 def _bad_reference():
-    from flask import jsonify
-
-    return jsonify(create_error_response("Unknown reference", 400)), 400
+    return _problem("Unknown reference", 400, "UNKNOWN_REFERENCE")
 
 
 def _too_many():
-    from flask import jsonify
-
-    message = f"At most {MAX_BULK_ITEMS} items per request"
-    return jsonify(create_error_response(message, 400)), 400
+    return _problem(f"At most {MAX_BULK_ITEMS} items per request", 413, "TOO_MANY_ITEMS")
 
 
 def _add_dashboard_routes(blueprint, metrics, webhook, access) -> None:
@@ -374,7 +412,7 @@ def _create_nested_route(blueprint, access, parent_plural, child_plural, foreign
         if status:
             return _refused(status)
         if access.readable(user, role, parent, parent_id) is None:
-            return jsonify(create_error_response("Parent not found", 404)), 404
+            return _problem("Parent not found", 404, "NOT_FOUND")
         user, role, status = access.authorize(request, child, "list")
         if status:
             return _refused(status)
@@ -389,7 +427,7 @@ def _create_nested_route(blueprint, access, parent_plural, child_plural, foreign
             page = max(0, int(request.args.get("page", 0)))
             size = max(1, min(100, int(request.args.get("size", 20))))
         except (ValueError, TypeError):
-            return jsonify(create_error_response("Invalid page or size parameter", 400)), 400
+            return _problem("Invalid page or size parameter", 400, "INVALID_PARAMETER")
 
         fields = queryable_fields(child)
         items = apply_search(items, request.args.get("search"), fields)
@@ -490,7 +528,7 @@ def _create_flask_routes(
                 page = max(0, int(params.get("page", 0)))
                 size = max(1, min(100, int(params.get("size", 20))))
             except (ValueError, TypeError):
-                return jsonify(create_error_response("Invalid page or size parameter", 400)), 400
+                return _problem("Invalid page or size parameter", 400, "INVALID_PARAMETER")
             sort = params.get("sort")
             search = params.get("search")
             expand = params.get("expand")
@@ -526,11 +564,11 @@ def _create_flask_routes(
 
             item = storage.cached_get(_table, item_id, lookup_field=_lf)
             if item is None:
-                return jsonify(create_error_response("Not found", 404)), 404
+                return _problem("Not found", 404, "NOT_FOUND")
 
             scope_filter = _get_scope(user, role)
             if scope_filter and not all(item.get(k) == v for k, v in scope_filter.items()):
-                return jsonify(create_error_response("Not found", 404)), 404
+                return _problem("Not found", 404, "NOT_FOUND")
 
             expand = request.args.get("expand")
             if expand:
@@ -554,7 +592,7 @@ def _create_flask_routes(
                 return err
 
             if _audit is None:
-                return jsonify(create_error_response("Audit not enabled", 404)), 404
+                return _problem("Audit not enabled", 404, "FEATURE_DISABLED")
             history = access.history(user, role, schema, item_id, _audit)
             if history is None:
                 return _refused(404)
@@ -570,12 +608,16 @@ def _create_flask_routes(
 
             body = request.get_json(silent=True)
             if not body:
-                return jsonify(create_error_response("Request body is required", 400)), 400
+                return _problem("Request body is required", 400, "MALFORMED_BODY")
             data = {k: v for k, v in body.items() if k in _input}
 
             scope_filter = _get_scope(user, role)
             if scope_filter:
                 data.update(scope_filter)
+
+            refused = missing_fields(_schema, data)
+            if refused:
+                return _problem("Validation failed", 400, "VALIDATION_FAILED", details=refused)
 
             if not access.references_allowed(user, role, _schema, data):
                 return _bad_reference()
@@ -596,15 +638,15 @@ def _create_flask_routes(
 
             body = request.get_json(silent=True)
             if not body:
-                return jsonify(create_error_response("Request body is required", 400)), 400
+                return _problem("Request body is required", 400, "MALFORMED_BODY")
 
             old_item = storage.get(_table, item_id, lookup_field=_lf)
             if old_item is None:
-                return jsonify(create_error_response("Not found", 404)), 404
+                return _problem("Not found", 404, "NOT_FOUND")
 
             scope_filter = _get_scope(user, role)
             if scope_filter and not all(old_item.get(k) == v for k, v in scope_filter.items()):
-                return jsonify(create_error_response("Not found", 404)), 404
+                return _problem("Not found", 404, "NOT_FOUND")
 
             data = {k: v for k, v in body.items() if k in _input}
             data = access.writable_on_update(user, role, _schema, data)
@@ -612,7 +654,7 @@ def _create_flask_routes(
                 return _bad_reference()
             item = storage.update(_table, item_id, data, lookup_field=_lf) if data else old_item
             if item is None:
-                return jsonify(create_error_response("Not found", 404)), 404
+                return _problem("Not found", 404, "NOT_FOUND")
             _record("UPDATE", item, user, old=old_item)
             _broadcast("UPDATE", item)
             item = filter_response(item, _schema)
@@ -628,15 +670,15 @@ def _create_flask_routes(
 
             existing = storage.get(_table, item_id, lookup_field=_lf)
             if existing is None:
-                return jsonify(create_error_response("Not found", 404)), 404
+                return _problem("Not found", 404, "NOT_FOUND")
 
             scope_filter = _get_scope(user, role)
             if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                return jsonify(create_error_response("Not found", 404)), 404
+                return _problem("Not found", 404, "NOT_FOUND")
 
             deleted = storage.delete(_table, item_id, soft=supports_soft_delete, lookup_field=_lf)
             if not deleted:
-                return jsonify(create_error_response("Not found", 404)), 404
+                return _problem("Not found", 404, "NOT_FOUND")
             _record("DELETE", existing, user)
             _broadcast("DELETE", existing)
             return "", 204
@@ -653,7 +695,7 @@ def _create_flask_routes(
                     return _refused(404)
                 restored = storage.restore(_table, item_id, lookup_field=_lf)
                 if not restored:
-                    return jsonify(create_error_response("Not found", 404)), 404
+                    return _problem("Not found", 404, "NOT_FOUND")
                 _broadcast("RESTORE", record)
                 return "", 204
 
@@ -666,7 +708,7 @@ def _create_flask_routes(
 
             body = request.get_json(silent=True)
             if not isinstance(body, list):
-                return jsonify(create_error_response("Request body must be a JSON array", 400)), 400
+                return _problem("Request body must be a JSON array", 400, "LIST_EXPECTED")
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many()
 
@@ -707,7 +749,7 @@ def _create_flask_routes(
 
             body = request.get_json(silent=True)
             if not isinstance(body, list):
-                return jsonify(create_error_response("Request body must be a JSON array", 400)), 400
+                return _problem("Request body must be a JSON array", 400, "LIST_EXPECTED")
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many()
 
@@ -761,7 +803,7 @@ def _create_flask_routes(
 
             body = request.get_json(silent=True)
             if not isinstance(body, list):
-                return jsonify(create_error_response("Request body must be a JSON array", 400)), 400
+                return _problem("Request body must be a JSON array", 400, "LIST_EXPECTED")
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many()
 
@@ -807,9 +849,7 @@ def _create_flask_routes(
 
             fmt = request.args.get("format", "csv").lower()
             if fmt not in EXPORTERS:
-                return jsonify(create_error_response(
-                    f"Unsupported format: {fmt}. Use csv, xlsx, or pdf", 400,
-                )), 400
+                return _problem(f"Unsupported format: {fmt}. Use csv, xlsx, or pdf", 400, "FORMAT_UNAVAILABLE")
             items = storage.list_all(_table)
 
             scope_filter = _get_scope(user, role)
@@ -821,13 +861,13 @@ def _create_flask_routes(
             if requested:
                 fields = [f for f in requested.split(",") if f in all_fields]
                 if not fields:
-                    return jsonify(create_error_response(f"No valid fields. Available: {', '.join(all_fields)}", 400)), 400
+                    return _problem(f"No valid fields. Available: {', '.join(all_fields)}", 400, "INVALID_PARAMETER")
             else:
                 fields = all_fields
             try:
                 content = EXPORTERS[fmt](items, fields)
             except ImportError as e:
-                return jsonify(create_error_response(str(e), 400)), 400
+                return _problem(str(e), 400, "FORMAT_UNAVAILABLE")
             return FlaskResponse(
                 content,
                 mimetype=CONTENT_TYPES[fmt],
