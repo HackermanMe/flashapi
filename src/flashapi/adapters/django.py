@@ -17,7 +17,6 @@ from flashapi.core.schema import Model, ModelSchema
 from flashapi.core.visibility import (
     export_fields,
     filter_response,
-    missing_fields,
     select_fields,
     writable_fields,
 )
@@ -178,6 +177,20 @@ def get_operations() -> FlashOperations:
     if _OPERATIONS is None:
         raise RuntimeError("generate_urls() has not run yet")
     return _OPERATIONS
+
+
+def _problems(view):
+    """A refusal raised by the operations a generated view calls becomes a problem document."""
+    import functools
+
+    @functools.wraps(view)
+    def wrapper(request, *args, **kwargs):
+        try:
+            return view(request, *args, **kwargs)
+        except FlashAPIError as e:
+            return _problem(request, e.message, e.status, e.code, **e.extra)
+
+    return wrapper
 
 
 class FlashAPIErrorMiddleware:
@@ -345,7 +358,6 @@ def _create_django_views(
     entity_name = schema.name
     entity_audit = schema.audit
     supports_soft_delete = schema.soft_delete
-    model_current_user_field = schema.current_user_field
     patterns = []
 
     def _check_auth(request, operation):
@@ -377,6 +389,7 @@ def _create_django_views(
     # --- List + Create ---
     if "list" in schema.permissions or "create" in schema.permissions:
 
+        @_problems
         def collection_view(request, _table=table, _fields=field_names, _schema=schema,
                             _input=input_fields, _lookup=lookup_field):
             if request.method == "GET" and "list" in _schema.permissions:
@@ -431,42 +444,8 @@ def _create_django_views(
                     body = json.loads(request.body)
                 except (json.JSONDecodeError, ValueError):
                     return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
-                data = {k: v for k, v in body.items() if k in _input}
-
-                scope_filter = _get_scope(user, role)
-                if scope_filter:
-                    data.update(scope_filter)
-
-                # Auto-inject current user if current_user_field specified
-                if model_current_user_field and user and auth_backend:
-                    user_id = auth_backend.get_owner_id(user)
-                    if user_id is not None:
-                        # For ForeignKey fields, Django expects field_id
-                        # For non-FK fields, use field directly
-                        # Try FK syntax first (most common case)
-                        try:
-                            storage._model._meta.get_field(model_current_user_field)
-                            field = storage._model._meta.get_field(model_current_user_field)
-                            if field.many_to_one:  # ForeignKey
-                                data[f"{model_current_user_field}_id"] = user_id
-                            else:
-                                data[model_current_user_field] = user_id
-                        except Exception:
-                            # Fallback: assume FK
-                            data[f"{model_current_user_field}_id"] = user_id
-
-                refused = missing_fields(_schema, data)
-                if refused:
-                    return _problem(request, "Validation failed", 400, "VALIDATION_FAILED", details=refused)
-
-                if not access.references_allowed(user, role, _schema, data):
-                    return _bad_reference(request)
-
-                item = storage.create(_table, data)
-                _record("CREATE", item, user)
-                _broadcast("CREATE", item)
-                item = filter_response(item, _schema)
-                return JsonResponse(create_item_response(item, formatter), status=201)
+                item = operations.create(_schema.name, body, user=user)
+                return JsonResponse(create_item_response(filter_response(item, _schema), formatter), status=201)
 
             return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
 
@@ -479,7 +458,7 @@ def _create_django_views(
             if request.method != "POST":
                 return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
 
-            user, role, err = _check_auth(request, "create")
+            user, _, err = _check_auth(request, "create")
             if err:
                 return err
 
@@ -492,29 +471,15 @@ def _create_django_views(
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many(request)
 
-            scope_filter = _get_scope(user, role)
             succeeded = 0
             failed = 0
             results = []
-            written = []
             for item_data in body:
                 try:
-                    data = {k: v for k, v in item_data.items() if k in _input}
-                    if scope_filter:
-                        data.update(scope_filter)
-                    if not access.references_allowed(user, role, _schema, data):
-                        failed += 1
-                        continue
-                    item = storage.create(_table, data)
-                    written.append((item, None))
-                    item = filter_response(item, _schema)
-                    results.append(item)
+                    results.append(filter_response(operations.create(_schema.name, item_data, user=user), _schema))
                     succeeded += 1
                 except Exception:
                     failed += 1
-            for record, old in written:
-                _record("CREATE", record, user, old=old)
-                _broadcast("CREATE", record)
             return JsonResponse({
                 "data": results,
                 "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
@@ -524,7 +489,7 @@ def _create_django_views(
             if request.method == "POST":
                 return bulk_create_view(request)
             if request.method == "PUT":
-                user, role, err = _check_auth(request, "update")
+                user, _, err = _check_auth(request, "update")
                 if err:
                     return err
 
@@ -537,49 +502,27 @@ def _create_django_views(
                 if len(body) > MAX_BULK_ITEMS:
                     return _too_many(request)
 
-                scope_filter = _get_scope(user, role)
                 succeeded = 0
                 failed = 0
                 results = []
-                written = []
                 for item_data in body:
                     try:
                         item_id = item_data.get(_lf)
                         if item_id is None:
                             failed += 1
                             continue
-                        existing = storage.get(_table, item_id, lookup_field=_lf)
-                        if existing is None:
-                            failed += 1
-                            continue
-                        if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                            failed += 1
-                            continue
-                        data = {k: v for k, v in item_data.items() if k in _input and k != _lf}
-                        data = access.writable_on_update(user, role, _schema, data)
-                        if not access.references_allowed(user, role, _schema, data):
-                            failed += 1
-                            continue
-                        item = storage.update(_table, item_id, data, lookup_field=_lf) if data else existing
-                        if item:
-                            written.append((item, existing))
-                            item = filter_response(item, _schema)
-                            results.append(item)
-                            succeeded += 1
-                        else:
-                            failed += 1
+                        data = {k: v for k, v in item_data.items() if k != _lf}
+                        results.append(filter_response(operations.update(_schema.name, item_id, data, user=user), _schema))
+                        succeeded += 1
                     except Exception:
                         failed += 1
-                for record, old in written:
-                    _record("UPDATE", record, user, old=old)
-                    _broadcast("UPDATE", record)
                 return JsonResponse({
                     "data": results,
                     "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
                 }, status=200)
 
             if request.method == "DELETE":
-                user, role, err = _check_auth(request, "delete")
+                user, _, err = _check_auth(request, "delete")
                 if err:
                     return err
 
@@ -592,30 +535,14 @@ def _create_django_views(
                 if len(body) > MAX_BULK_ITEMS:
                     return _too_many(request)
 
-                scope_filter = _get_scope(user, role)
                 succeeded = 0
                 failed = 0
-                written = []
                 for item_id in body:
                     try:
-                        existing = storage.get(_table, item_id, lookup_field=_lf)
-                        if existing is None:
-                            failed += 1
-                            continue
-                        if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                            failed += 1
-                            continue
-                        deleted = storage.delete(_table, item_id, soft=supports_soft_delete, lookup_field=_lf)
-                        if deleted:
-                            written.append((existing, None))
-                            succeeded += 1
-                        else:
-                            failed += 1
+                        operations.delete(_schema.name, item_id, user=user)
+                        succeeded += 1
                     except Exception:
                         failed += 1
-                for record, old in written:
-                    _record("DELETE", record, user, old=old)
-                    _broadcast("DELETE", record)
                 return JsonResponse({
                     "data": [],
                     "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
@@ -628,7 +555,7 @@ def _create_django_views(
     elif "update" in schema.permissions or "delete" in schema.permissions:
         def bulk_view(request, _table=table, _input=input_fields, _schema=schema, _lf=lookup_field):
             if request.method == "PUT" and "update" in schema.permissions:
-                user, role, err = _check_auth(request, "update")
+                user, _, err = _check_auth(request, "update")
                 if err:
                     return err
 
@@ -641,49 +568,27 @@ def _create_django_views(
                 if len(body) > MAX_BULK_ITEMS:
                     return _too_many(request)
 
-                scope_filter = _get_scope(user, role)
                 succeeded = 0
                 failed = 0
                 results = []
-                written = []
                 for item_data in body:
                     try:
                         item_id = item_data.get(_lf)
                         if item_id is None:
                             failed += 1
                             continue
-                        existing = storage.get(_table, item_id, lookup_field=_lf)
-                        if existing is None:
-                            failed += 1
-                            continue
-                        if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                            failed += 1
-                            continue
-                        data = {k: v for k, v in item_data.items() if k in _input and k != _lf}
-                        data = access.writable_on_update(user, role, _schema, data)
-                        if not access.references_allowed(user, role, _schema, data):
-                            failed += 1
-                            continue
-                        item = storage.update(_table, item_id, data, lookup_field=_lf) if data else existing
-                        if item:
-                            written.append((item, existing))
-                            item = filter_response(item, _schema)
-                            results.append(item)
-                            succeeded += 1
-                        else:
-                            failed += 1
+                        data = {k: v for k, v in item_data.items() if k != _lf}
+                        results.append(filter_response(operations.update(_schema.name, item_id, data, user=user), _schema))
+                        succeeded += 1
                     except Exception:
                         failed += 1
-                for record, old in written:
-                    _record("UPDATE", record, user, old=old)
-                    _broadcast("UPDATE", record)
                 return JsonResponse({
                     "data": results,
                     "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
                 }, status=200)
 
             if request.method == "DELETE" and "delete" in schema.permissions:
-                user, role, err = _check_auth(request, "delete")
+                user, _, err = _check_auth(request, "delete")
                 if err:
                     return err
 
@@ -696,30 +601,14 @@ def _create_django_views(
                 if len(body) > MAX_BULK_ITEMS:
                     return _too_many(request)
 
-                scope_filter = _get_scope(user, role)
                 succeeded = 0
                 failed = 0
-                written = []
                 for item_id in body:
                     try:
-                        existing = storage.get(_table, item_id, lookup_field=_lf)
-                        if existing is None:
-                            failed += 1
-                            continue
-                        if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                            failed += 1
-                            continue
-                        deleted = storage.delete(_table, item_id, soft=supports_soft_delete, lookup_field=_lf)
-                        if deleted:
-                            written.append((existing, None))
-                            succeeded += 1
-                        else:
-                            failed += 1
+                        operations.delete(_schema.name, item_id, user=user)
+                        succeeded += 1
                     except Exception:
                         failed += 1
-                for record, old in written:
-                    _record("DELETE", record, user, old=old)
-                    _broadcast("DELETE", record)
                 return JsonResponse({
                     "data": [],
                     "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
@@ -812,6 +701,7 @@ def _create_django_views(
     # --- Detail (read, update, delete) ---
     if any(op in schema.permissions for op in ["read", "update", "delete"]):
 
+        @_problems
         def detail_view(request, item_id, _table=table, _fields=field_names, _schema=schema,
                         _input=input_fields, _lookup=lookup_field):
             if request.method == "GET" and "read" in _schema.permissions:
@@ -847,44 +737,15 @@ def _create_django_views(
                 except (json.JSONDecodeError, ValueError):
                     return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
 
-                old_item = storage.get(_table, item_id, lookup_field=_lookup)
-                if old_item is None:
-                    return _problem(request, "Not found", 404, "NOT_FOUND")
-
-                scope_filter = _get_scope(user, role)
-                if scope_filter and not all(old_item.get(k) == v for k, v in scope_filter.items()):
-                    return _problem(request, "Not found", 404, "NOT_FOUND")
-
-                data = {k: v for k, v in body.items() if k in _input}
-                data = access.writable_on_update(user, role, _schema, data)
-                if not access.references_allowed(user, role, _schema, data):
-                    return _bad_reference(request)
-                item = storage.update(_table, item_id, data, lookup_field=_lookup) if data else old_item
-                if item is None:
-                    return _problem(request, "Not found", 404, "NOT_FOUND")
-                _record("UPDATE", item, user, old=old_item)
-                _broadcast("UPDATE", item)
-                item = filter_response(item, _schema)
-                return JsonResponse(create_item_response(item, formatter))
+                item = operations.update(_schema.name, item_id, body, user=user)
+                return JsonResponse(create_item_response(filter_response(item, _schema), formatter))
 
             if request.method == "DELETE" and "delete" in _schema.permissions:
                 user, role, err = _check_auth(request, "delete")
                 if err:
                     return err
 
-                existing = storage.get(_table, item_id, lookup_field=_lookup)
-                if existing is None:
-                    return _problem(request, "Not found", 404, "NOT_FOUND")
-
-                scope_filter = _get_scope(user, role)
-                if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                    return _problem(request, "Not found", 404, "NOT_FOUND")
-
-                deleted = storage.delete(_table, item_id, soft=supports_soft_delete, lookup_field=_lookup)
-                if not deleted:
-                    return _problem(request, "Not found", 404, "NOT_FOUND")
-                _record("DELETE", existing, user)
-                _broadcast("DELETE", existing)
+                operations.delete(_schema.name, item_id, user=user)
                 return HttpResponse(status=204)
 
             return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
@@ -897,21 +758,16 @@ def _create_django_views(
     # --- Restore (only if soft_delete) ---
     if "delete" in schema.permissions and supports_soft_delete:
 
+        @_problems
         def restore_view(request, item_id, _table=table, _lookup=lookup_field):
             if request.method != "POST":
                 return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
 
-            user, role, err = _check_auth(request, "delete")
+            user, _, err = _check_auth(request, "delete")
             if err:
                 return err
 
-            record = access.may_restore(user, role, schema, item_id, _lookup)
-            if record is None:
-                return _refused(request, 404)
-            restored = storage.restore(_table, item_id, lookup_field=_lookup)
-            if not restored:
-                return _problem(request, "Not found", 404, "NOT_FOUND")
-            _broadcast("RESTORE", record)
+            operations.restore(schema.name, item_id, user=user)
             return HttpResponse(status=204)
 
         if lookup_field == "id":

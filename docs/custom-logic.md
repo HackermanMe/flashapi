@@ -291,6 +291,7 @@ Before your function runs, FlashAPI:
 What it answers:
 
 - A refusal is a [problem document](errors.md), with the right `code` (`AUTHENTICATION_REQUIRED`, `ACCESS_DENIED`, `NOT_FOUND`).
+- The generated routes (create, update, delete, restore and the bulk routes) call these same operations. What you do from your own code is checked, traced and announced exactly as what a client does.
 - A record returned by `FlashOperations` (alone, in a list or in a `Page`) is shown as the generated routes show it, without its hidden and write-only fields. Anything else you return, a dict of your own for instance, is sent as it is.
 
 The rate limit of the application already covers these routes. A route without `entity` is left alone, as before.

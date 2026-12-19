@@ -47,6 +47,7 @@ class Part(models.Model):
     name = models.CharField(max_length=10)
     qty = models.IntegerField(default=0)
     received = models.DateField(null=True, blank=True)
+    author = models.IntegerField(null=True, blank=True)
     tenant = models.CharField(max_length=50, blank=True)
 
     class Meta:
@@ -59,6 +60,9 @@ DIRECTORY = {"ann@acme": {"INVOICE_READ"}, "bea@acme": {"INVOICE_READ", "INVOICE
 class Auth(AuthBackend):
     def authenticate(self, request):
         return request.headers.get("x-user")
+
+    def get_owner_id(self, user):
+        return {"ann@acme": 7}.get(user)
 
     def get_permissions(self, user):
         if user == "broken@acme":
@@ -77,7 +81,7 @@ _urls = generate_urls(
            scope="tenant", tenant_field="tenant", soft_delete=True, cache=True),
      Model(Invoice, access={"read": "INVOICE_READ", "create": "INVOICE_WRITE", "export": "INVOICE_EXPORT",
                             "delete": ["INVOICE_DELETE", "admin"]}),
-     Model(Part, scope="tenant", tenant_field="tenant", importable=True,
+     Model(Part, scope="tenant", tenant_field="tenant", importable=True, current_user_field="author",
            access={"list": "authenticated", "read": "authenticated", "create": "authenticated"})],
     auth_backend=Auth(),
     idempotency=True,
@@ -351,3 +355,19 @@ def test_the_import_template_names_the_columns(api):
 def test_an_entity_that_is_not_importable_has_no_import_route(api):
     client, _ = api
     assert client.post("/api/notes/import/", upload("text\nx\n"), headers=A).status_code == 404
+
+
+def test_the_current_user_is_written_by_the_generated_routes(api):
+    client, _ = api
+    created = client.post("/api/parts/", {"name": "bolt", "author": 99}, content_type="application/json", headers=A)
+    assert (created.status_code, created.json()["data"]["author"]) == (201, 7)
+
+
+def test_generated_routes_refuse_with_problem_documents(api):
+    client, note = api
+    missing = client.put("/api/notes/999/", {"text": "x"}, content_type="application/json", headers=A)
+    assert (missing.status_code, missing["Content-Type"], missing.json()["code"]) == (404, "application/problem+json", "NOT_FOUND")
+    assert client.delete("/api/notes/999/", headers=A).json()["code"] == "NOT_FOUND"
+    assert client.post("/api/notes/999/restore/", headers=A).json()["code"] == "NOT_FOUND"
+    unknown = client.post("/api/parts/", {"name": "x"}, content_type="application/json", headers=B)
+    assert unknown.status_code == 201  # another tenant creates in its own tenant

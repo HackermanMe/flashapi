@@ -204,6 +204,7 @@ class FlashAPI:
         schema.scope = wrapper.scope
         schema.tenant_field = wrapper.tenant_field
         schema.owner_field = wrapper.owner_field
+        schema.current_user_field = wrapper.current_user_field
 
         from flashapi.core.schema import validate_soft_delete
         validate_soft_delete(wrapper.model_class, wrapper.soft_delete)
@@ -658,23 +659,12 @@ class FlashAPI:
 
         @self._app.post(f"{bp}/{table}", status_code=201, tags=[tag], name=f"{table}_create")
         async def route(request: Request, body: body_model):
-            user, role, err = self._check_auth(request, "create", model_schema)
+            user, _, err = self._check_auth(request, "create", model_schema)
             if err:
                 return err
 
-            data = {k: v for k, v in body.model_dump(exclude_unset=True).items() if k in input_fields}
-
-            scope_filter = self._get_scope_filter(user, role, model_schema)
-            if scope_filter:
-                data.update(scope_filter)
-            if not self._access.references_allowed(user, role, model_schema, data):
-                return _bad_reference(request)
-
-            item = storage.create(table, data)
-            self._record(model_schema, "CREATE", item, user)
-            await self._broadcast(model_schema, "CREATE", item)
-            item = filter_response(item, model_schema)
-            return create_item_response(item, formatter)
+            item = self._operations.create(model_schema.name, body.model_dump(exclude_unset=True), user=user)
+            return create_item_response(filter_response(item, model_schema), formatter)
 
     def _add_update_route(self, table, input_fields, formatter, storage, tag, body_model, model_schema, lookup_field="id") -> None:
         bp = self._base_path
@@ -682,61 +672,27 @@ class FlashAPI:
 
         @self._app.put(f"{bp}/{table}/{{item_id}}", tags=[tag], name=f"{table}_update")
         async def route(request: Request, item_id: str, body: body_model):
-            user, role, err = self._check_auth(request, "update", model_schema)
+            user, _, err = self._check_auth(request, "update", model_schema)
             if err:
                 return err
 
-            lookup_id = _parse_lookup_id(item_id, lf)
-            old_item = storage.get(table, lookup_id, lookup_field=lf)
-            if old_item is None:
-                return _problem(request, "Not found", 404, "NOT_FOUND")
-
-            scope_filter = self._get_scope_filter(user, role, model_schema)
-            if scope_filter and not all(old_item.get(k) == v for k, v in scope_filter.items()):
-                return _problem(request, "Not found", 404, "NOT_FOUND")
-
-            data = {k: v for k, v in body.model_dump(exclude_unset=True).items() if k in input_fields}
-            data = self._access.writable_on_update(user, role, model_schema, data)
-            if not self._access.references_allowed(user, role, model_schema, data):
-                return _bad_reference(request)
-            item = storage.update(table, lookup_id, data, lookup_field=lf) if data else old_item
-            if item is None:
-                return _problem(request, "Not found", 404, "NOT_FOUND")
-            self._record(model_schema, "UPDATE", item, user, old=old_item)
-            await self._broadcast(model_schema, "UPDATE", item)
-            item = filter_response(item, model_schema)
-            return create_item_response(item, formatter)
+            item = self._operations.update(
+                model_schema.name, _parse_lookup_id(item_id, lf), body.model_dump(exclude_unset=True), user=user,
+            )
+            return create_item_response(filter_response(item, model_schema), formatter)
 
     def _add_delete_route(self, table, storage, tag, lookup_field="id") -> None:
         bp = self._base_path
         lf = lookup_field
-        schema_soft_delete = next((s.soft_delete for s in self._schemas if s.name == tag), False)
-        _model_schema = next((s for s in self._schemas if s.name == tag), None)
+        _model_schema = next(s for s in self._schemas if s.name == tag)
 
         @self._app.delete(f"{bp}/{table}/{{item_id}}", status_code=204, tags=[tag], name=f"{table}_delete")
         async def route(request: Request, item_id: str):
-            if _model_schema:
-                user, role, err = self._check_auth(request, "delete", _model_schema)
-                if err:
-                    return err
-            else:
-                user, role = None, "admin"
+            user, _, err = self._check_auth(request, "delete", _model_schema)
+            if err:
+                return err
 
-            lookup_id = _parse_lookup_id(item_id, lf)
-            existing = storage.get(table, lookup_id, lookup_field=lf)
-            if existing is None:
-                return _problem(request, "Not found", 404, "NOT_FOUND")
-
-            if _model_schema:
-                scope_filter = self._get_scope_filter(user, role, _model_schema)
-                if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                    return _problem(request, "Not found", 404, "NOT_FOUND")
-
-            deleted = storage.delete(table, lookup_id, soft=schema_soft_delete, lookup_field=lf)
-            if not deleted:
-                return _problem(request, "Not found", 404, "NOT_FOUND")
-            self._record(_model_schema, "DELETE", existing, user)
-            await self._broadcast(_model_schema, "DELETE", existing)
+            self._operations.delete(_model_schema.name, _parse_lookup_id(item_id, lf), user=user)
             return None
 
     def _add_export_route(self, table, storage, tag, model_schema) -> None:
@@ -814,7 +770,7 @@ class FlashAPI:
 
         @self._app.post(f"{bp}/{table}/bulk", status_code=201, tags=[tag], name=f"{table}_bulk_create")
         async def route(request: Request):
-            user, role, err = self._check_auth(request, "create", model_schema)
+            user, _, err = self._check_auth(request, "create", model_schema)
             if err:
                 return err
 
@@ -824,29 +780,16 @@ class FlashAPI:
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many(request)
 
-            scope_filter = self._get_scope_filter(user, role, model_schema)
             succeeded = 0
             failed = 0
             results = []
-            written = []
             for item_data in body:
                 try:
-                    data = {k: v for k, v in item_data.items() if k in input_fields}
-                    if scope_filter:
-                        data.update(scope_filter)
-                    if not self._access.references_allowed(user, role, model_schema, data):
-                        failed += 1
-                        continue
-                    item = storage.create(table, data)
-                    written.append((item, None))
-                    item = filter_response(item, model_schema)
-                    results.append(item)
+                    item = self._operations.create(model_schema.name, item_data, user=user)
+                    results.append(filter_response(item, model_schema))
                     succeeded += 1
                 except Exception:
                     failed += 1
-            for record, old in written:
-                self._record(model_schema, "CREATE", record, user, old=old)
-                await self._broadcast(model_schema, "CREATE", record)
             return {
                 "data": results,
                 "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
@@ -858,7 +801,7 @@ class FlashAPI:
 
         @self._app.put(f"{bp}/{table}/bulk", status_code=200, tags=[tag], name=f"{table}_bulk_update")
         async def route(request: Request):
-            user, role, err = self._check_auth(request, "update", model_schema)
+            user, _, err = self._check_auth(request, "update", model_schema)
             if err:
                 return err
 
@@ -868,43 +811,21 @@ class FlashAPI:
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many(request)
 
-            scope_filter = self._get_scope_filter(user, role, model_schema)
             succeeded = 0
             failed = 0
             results = []
-            written = []
             for item_data in body:
                 try:
                     item_id = item_data.get(lf)
                     if item_id is None:
                         failed += 1
                         continue
-                    lookup_id = _parse_lookup_id(str(item_id), lf)
-                    existing = storage.get(table, lookup_id, lookup_field=lf)
-                    if existing is None:
-                        failed += 1
-                        continue
-                    if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                        failed += 1
-                        continue
-                    data = {k: v for k, v in item_data.items() if k in input_fields and k != lf}
-                    data = self._access.writable_on_update(user, role, model_schema, data)
-                    if not self._access.references_allowed(user, role, model_schema, data):
-                        failed += 1
-                        continue
-                    item = storage.update(table, lookup_id, data, lookup_field=lf) if data else existing
-                    if item:
-                        written.append((item, existing))
-                        item = filter_response(item, model_schema)
-                        results.append(item)
-                        succeeded += 1
-                    else:
-                        failed += 1
+                    data = {k: v for k, v in item_data.items() if k != lf}
+                    item = self._operations.update(model_schema.name, _parse_lookup_id(str(item_id), lf), data, user=user)
+                    results.append(filter_response(item, model_schema))
+                    succeeded += 1
                 except Exception:
                     failed += 1
-            for record, old in written:
-                self._record(model_schema, "UPDATE", record, user, old=old)
-                await self._broadcast(model_schema, "UPDATE", record)
             return {
                 "data": results,
                 "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
@@ -913,11 +834,10 @@ class FlashAPI:
     def _add_bulk_delete_route(self, table, storage, tag, model_schema, lookup_field) -> None:
         bp = self._base_path
         lf = lookup_field
-        soft = model_schema.soft_delete if model_schema else False
 
         @self._app.delete(f"{bp}/{table}/bulk", status_code=200, tags=[tag], name=f"{table}_bulk_delete")
         async def route(request: Request):
-            user, role, err = self._check_auth(request, "delete", model_schema)
+            user, _, err = self._check_auth(request, "delete", model_schema)
             if err:
                 return err
 
@@ -927,31 +847,14 @@ class FlashAPI:
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many(request)
 
-            scope_filter = self._get_scope_filter(user, role, model_schema)
             succeeded = 0
             failed = 0
-            written = []
             for item_id in body:
                 try:
-                    lookup_id = _parse_lookup_id(str(item_id), lf)
-                    existing = storage.get(table, lookup_id, lookup_field=lf)
-                    if existing is None:
-                        failed += 1
-                        continue
-                    if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                        failed += 1
-                        continue
-                    deleted = storage.delete(table, lookup_id, soft=soft, lookup_field=lf)
-                    if deleted:
-                        written.append((existing, None))
-                        succeeded += 1
-                    else:
-                        failed += 1
+                    self._operations.delete(model_schema.name, _parse_lookup_id(str(item_id), lf), user=user)
+                    succeeded += 1
                 except Exception:
                     failed += 1
-            for record, old in written:
-                self._record(model_schema, "DELETE", record, user, old=old)
-                await self._broadcast(model_schema, "DELETE", record)
             return {
                 "data": [],
                 "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
@@ -961,20 +864,13 @@ class FlashAPI:
         bp = self._base_path
         lf = lookup_field
         _schema = model_schema
-        access = self._access
-
         @self._app.post(f"{bp}/{table}/{{item_id}}/restore", status_code=204, tags=[tag], name=f"{table}_restore")
         async def route(request: Request, item_id: str):
-            user, role, err = self._check_auth(request, "delete", _schema)
+            user, _, err = self._check_auth(request, "delete", _schema)
             if err:
                 return err
 
-            lookup_id = _parse_lookup_id(item_id, lf)
-            if access.may_restore(user, role, _schema, item_id, lf) is None:
-                return _refused(request, 404)
-            restored = storage.restore(table, lookup_id, lookup_field=lf)
-            if not restored:
-                return _problem(request, "Not found", 404, "NOT_FOUND")
+            self._operations.restore(_schema.name, _parse_lookup_id(item_id, lf), user=user)
             return None
 
     def _add_nested_list_route(self, parent_plural, child_plural, foreign_key, child_storage, formatter) -> None:
