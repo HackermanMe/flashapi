@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.6.0](https://github.com/HackermanMe/flashapi/compare/v0.5.0...v0.6.0) (2026-12-19)
+
+
+### ⚠ BREAKING CHANGES
+
+* align with Spring: problem documents, FlashOperations, permissions, import, cache and idempotency ([#6](https://github.com/HackermanMe/flashapi/issues/6))
+
+### Features
+
+* align with Spring: problem documents, FlashOperations, permissions, import, cache and idempotency ([#6](https://github.com/HackermanMe/flashapi/issues/6)) ([01c87f5](https://github.com/HackermanMe/flashapi/commit/01c87f5eddcf2b85abaf83dc1f0a53ad412ec713))
+
 ## [0.5.0](https://github.com/HackermanMe/flashapi/compare/v0.4.0...v0.5.0) (2026-12-16)
 
 
