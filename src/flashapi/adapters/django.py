@@ -734,7 +734,7 @@ def _create_django_views(
             if request.method != "GET":
                 return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
 
-            user, role, err = _check_auth(request, "list")
+            user, role, err = _check_auth(request, "export")
             if err:
                 return err
 

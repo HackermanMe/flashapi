@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -24,9 +25,7 @@ def same_origin(origin: str | None, host: str | None, allowed: list[str] | None 
 
 
 def _is_public(access, operation: str) -> bool:
-    if isinstance(access, dict):
-        access = access.get(operation, "authenticated")
-    return access is None or access is True or access == "public"
+    return check_access("public", access, operation)
 
 
 def _matches(record: dict, scope: dict) -> bool:
@@ -84,7 +83,12 @@ class Access:
         if user is None:
             return None, "public", 401
         role = self.auth.get_role(user)
-        if not check_access(role, schema.access, operation) or self.scope(user, role, schema) is None:
+        try:
+            permissions = set(self.auth.get_permissions(user))
+        except Exception:
+            logging.getLogger("flashapi").exception("get_permissions failed: access denied")
+            return user, role, 403
+        if not check_access(role, schema.access, operation, permissions) or self.scope(user, role, schema) is None:
             return user, role, 403
         return user, role, None
 
@@ -174,9 +178,13 @@ class Access:
             if user is None:
                 return False
             role = self.auth.get_role(user)
+            try:
+                permissions = set(self.auth.get_permissions(user))
+            except Exception:
+                return False
             scope = self.scope(user, role, schema)
             return (
-                check_access(role, schema.access, "read")
+                check_access(role, schema.access, "read", permissions)
                 and scope is not None
                 and _matches(record, scope)
             )

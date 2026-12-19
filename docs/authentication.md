@@ -227,9 +227,39 @@ Model(Article, access={
 })
 ```
 
-Operations are: `"list"`, `"read"`, `"create"`, `"update"`, `"delete"`.
+Operations are: `"list"`, `"read"`, `"create"`, `"update"`, `"delete"` and `"export"`.
 
-Any operation not in the dict defaults to `"authenticated"`.
+An operation that is not in the dict looks for its group, then for `"*"`, then defaults to `"authenticated"`:
+
+| Operation | Looks for, in this order |
+|-----------|--------------------------|
+| `list` | `"list"`, `"read"`, `"*"` |
+| `read` | `"read"`, `"*"` |
+| `create`, `update`, `delete` | the operation, `"write"`, `"*"` |
+| `export` | the access of `"list"`, and then `"export"` if you declare it |
+
+```python
+Model(Invoice, access={"read": "staff", "write": "admin", "export": "admin"})
+```
+
+A value can also be a list: any one of them is enough, `{"write": ["admin", "INVOICE_WRITE"]}`.
+
+### Permissions of your own
+
+A value that is not a built-in role is a permission. Which ones a user holds is up to your backend, which can read them from a central directory:
+
+```python
+class MyAuth(AuthBackend):
+    def get_permissions(self, user) -> set[str]:
+        return directory.permissions_of(user.username)   # {"INVOICE_READ", "INVOICE_WRITE"}
+
+Model(Invoice, access={"read": "INVOICE_READ", "write": "INVOICE_WRITE", "export": "INVOICE_EXPORT"})
+```
+
+- The default `get_permissions()` returns the role alone, so nothing changes if you do not override it.
+- The role counts as well: a user whose role is `staff` satisfies `"staff"` and `"authenticated"` whatever `get_permissions()` says. An `admin` holds every permission.
+- `get_permissions()` runs for every checked request and every real-time event. Cache it if it calls a slow service. If it raises, access is denied and the error is logged.
+- The same rules apply to your own routes (`entity=` and `operation=`, see [custom-logic.md](custom-logic.md)): `operation="ship"` can be a permission you declare as `access={"ship": "SHIP_ORDERS"}`.
 
 ### Role hierarchy
 

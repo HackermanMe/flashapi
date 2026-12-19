@@ -740,7 +740,7 @@ class FlashAPI:
 
         @self._app.get(f"{bp}/{table}/export", tags=[tag], name=f"{table}_export")
         async def route(request: Request, format: str = Query("csv"), fields: str = Query("")):
-            user, role, err = self._check_auth(request, "list", model_schema)
+            user, role, err = self._check_auth(request, "export", model_schema)
             if err:
                 return err
 

@@ -851,7 +851,7 @@ def _create_flask_routes(
         def export_items(_table=table, _schema=model_schema):
             from flask import Response as FlaskResponse
 
-            user, role, err = _check_auth("list")
+            user, role, err = _check_auth("export")
             if err:
                 return err
 
