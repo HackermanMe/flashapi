@@ -1,4 +1,4 @@
-"""Export functionality — CSV (built-in), XLSX and PDF (optional deps)."""
+"""Export functionality - CSV (built-in), XLSX and PDF (optional deps)."""
 
 from __future__ import annotations
 

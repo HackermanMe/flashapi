@@ -1,5 +1,5 @@
 """
-FlashAPI + Flask — Minimal example.
+FlashAPI + Flask - Minimal example.
 
 Run:
     pip install flashapi[flask]

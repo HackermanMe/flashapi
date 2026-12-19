@@ -35,7 +35,7 @@
 
 FlashAPI handles **authorization** (who can do what) but NOT **authentication** (login, tokens, OAuth).
 
-You plug in your auth stack (django-allauth, python-jose, authlib, OTP, magic links, passkeys — whatever you use) via a simple interface. FlashAPI only asks two questions:
+You plug in your auth stack (django-allauth, python-jose, authlib, OTP, magic links, passkeys - whatever you use) via a simple interface. FlashAPI only asks two questions:
 
 1. **Who is this user?** (or is there no user at all)
 2. **What role do they have?**
@@ -126,12 +126,12 @@ class MyAuth(AuthBackend):
         """Return the user's role as a string.
 
         Built-in roles (ordered by privilege):
-        - "public"        — unauthenticated (FlashAPI uses this internally)
-        - "authenticated" — any logged-in user
-        - "staff"         — elevated privileges
-        - "admin"         — full access, bypasses all scopes
+        - "public"        - unauthenticated (FlashAPI uses this internally)
+        - "authenticated" - any logged-in user
+        - "staff"         - elevated privileges
+        - "admin"         - full access, bypasses all scopes
 
-        You can also return custom role strings — they're matched literally.
+        You can also return custom role strings - they're matched literally.
         """
         ...
 
@@ -211,7 +211,7 @@ Model(Config, access="admin")            # Admin only
 Model(Secret, access=False)              # Only admin can access (blocks everyone else)
 ```
 
-Without `access` (or `access=None`), the model is **public** — no authentication required. This preserves backward compatibility.
+Without `access` (or `access=None`), the model is **public** - no authentication required. This preserves backward compatibility.
 
 ### Per-operation access
 
@@ -227,9 +227,39 @@ Model(Article, access={
 })
 ```
 
-Operations are: `"list"`, `"read"`, `"create"`, `"update"`, `"delete"`.
+Operations are: `"list"`, `"read"`, `"create"`, `"update"`, `"delete"` and `"export"`.
 
-Any operation not in the dict defaults to `"authenticated"`.
+An operation that is not in the dict looks for its group, then for `"*"`, then defaults to `"authenticated"`:
+
+| Operation | Looks for, in this order |
+|-----------|--------------------------|
+| `list` | `"list"`, `"read"`, `"*"` |
+| `read` | `"read"`, `"*"` |
+| `create`, `update`, `delete` | the operation, `"write"`, `"*"` |
+| `export` | the access of `"list"`, and then `"export"` if you declare it |
+
+```python
+Model(Invoice, access={"read": "staff", "write": "admin", "export": "admin"})
+```
+
+A value can also be a list: any one of them is enough, `{"write": ["admin", "INVOICE_WRITE"]}`.
+
+### Permissions of your own
+
+A value that is not a built-in role is a permission. Which ones a user holds is up to your backend, which can read them from a central directory:
+
+```python
+class MyAuth(AuthBackend):
+    def get_permissions(self, user) -> set[str]:
+        return directory.permissions_of(user.username)   # {"INVOICE_READ", "INVOICE_WRITE"}
+
+Model(Invoice, access={"read": "INVOICE_READ", "write": "INVOICE_WRITE", "export": "INVOICE_EXPORT"})
+```
+
+- The default `get_permissions()` returns the role alone, so nothing changes if you do not override it.
+- The role counts as well: a user whose role is `staff` satisfies `"staff"` and `"authenticated"` whatever `get_permissions()` says. An `admin` holds every permission.
+- `get_permissions()` runs for every checked request and every real-time event. Cache it if it calls a slow service. If it raises, access is denied and the error is logged.
+- The same rules apply to your own routes (`entity=` and `operation=`, see [custom-logic.md](custom-logic.md)): `operation="ship"` can be a permission you declare as `access={"ship": "SHIP_ORDERS"}`.
 
 ### Role hierarchy
 
@@ -257,15 +287,15 @@ def get_role(self, user):
 Model(Budget, access="finance")  # Only users with role "finance" or "admin"
 ```
 
-Custom roles are not part of the hierarchy — only `"admin"` gets automatic bypass.
+Custom roles are not part of the hierarchy - only `"admin"` gets automatic bypass.
 
 ### HTTP responses
 
-| Situation | Status | Body |
+| Situation | Status | `code` (see [errors.md](errors.md)) |
 |-----------|--------|------|
-| No auth header + protected resource | 401 | `{"error": "Authentication required", "status": 401}` |
-| Valid auth but insufficient role | 403 | `{"error": "Forbidden", "status": 403}` |
-| Valid auth but item belongs to another tenant | 404 | `{"error": "Not found", "status": 404}` |
+| No auth header + protected resource | 401 | `AUTHENTICATION_REQUIRED` |
+| Valid auth but insufficient role | 403 | `ACCESS_DENIED` |
+| Valid auth but item belongs to another tenant | 404 | `NOT_FOUND` |
 
 Cross-tenant violations return **404** (not 403) to avoid leaking information about existence.
 
@@ -273,7 +303,7 @@ Cross-tenant violations return **404** (not 403) to avoid leaking information ab
 
 ## Multi-Tenancy (Scope)
 
-Scope controls **data isolation** — which records a user can see and touch.
+Scope controls **data isolation** - which records a user can see and touch.
 
 ### Tenant isolation
 
@@ -333,16 +363,16 @@ Both filters are applied. A teacher in school A can only see notes they created 
 
 ### Admin bypass
 
-Users with role `"admin"` (from `get_role()`) **bypass all scopes**. They see all data across all tenants. This is intentional — admins need full visibility.
+Users with role `"admin"` (from `get_role()`) **bypass all scopes**. They see all data across all tenants. This is intentional - admins need full visibility.
 
-If you don't want global admin access, don't return `"admin"` from `get_role()`. Use `"staff"` as your highest role instead — it doesn't bypass scopes.
+If you don't want global admin access, don't return `"admin"` from `get_role()`. Use `"staff"` as your highest role instead - it doesn't bypass scopes.
 
 ### No scope (shared data)
 
 Some models are reference data shared across all tenants:
 
 ```python
-Model(AnneeScolaire, access="authenticated")  # No scope — all authenticated users see everything
+Model(AnneeScolaire, access="authenticated")  # No scope - all authenticated users see everything
 Model(Matiere, access={"list": "public", "read": "public", "create": "admin"})
 ```
 
@@ -413,7 +443,7 @@ urlpatterns = [
 
 ### Django + session auth
 
-Simplest case — standard Django login:
+Simplest case - standard Django login:
 
 ```python
 # auth_backend.py
@@ -564,7 +594,7 @@ from .auth_backend import EcoleAuth
 urlpatterns = [
     path("api/", include(generate_urls(
         models=[
-            # Reference data — public read, admin write
+            # Reference data - public read, admin write
             Model(AnneeScolaire, lookup_field='tracking_id',
                   access={"list": "public", "read": "public", "create": "admin", "update": "admin", "delete": "admin"}),
             Model(Matiere, lookup_field='tracking_id',
@@ -572,7 +602,7 @@ urlpatterns = [
             Model(Niveau, lookup_field='tracking_id',
                   access={"list": "public", "read": "public", "create": "admin", "update": "admin", "delete": "admin"}),
 
-            # School-scoped data — staff+ can CRUD, isolated by school
+            # School-scoped data - staff+ can CRUD, isolated by school
             Model(Eleve, lookup_field='tracking_id', audit=True, soft_delete=True,
                   access="staff", scope="tenant", tenant_field="ecole_id"),
             Model(Classe, lookup_field='tracking_id',
@@ -580,16 +610,16 @@ urlpatterns = [
             Model(Enseignant, lookup_field='tracking_id',
                   access="staff", scope="tenant", tenant_field="ecole_id"),
 
-            # Teacher's own data — each teacher sees only their schedule
+            # Teacher's own data - each teacher sees only their schedule
             Model(EmploiDuTemps, lookup_field='tracking_id', soft_delete=True,
                   access="authenticated", scope="owner", owner_field="enseignant_id"),
 
-            # Notes — isolated by school AND teacher
+            # Notes - isolated by school AND teacher
             Model(Note, lookup_field='tracking_id', audit=True,
                   access="authenticated", scope="both",
                   tenant_field="ecole_id", owner_field="enseignant_id"),
 
-            # Payments — school-scoped, staff only, with audit
+            # Payments - school-scoped, staff only, with audit
             Model(Paiement, lookup_field='tracking_id', audit=True,
                   access="staff", scope="tenant", tenant_field="ecole_id"),
         ],
@@ -660,7 +690,7 @@ FlashAPI(
 ### Security guarantees
 
 1. **No information leakage**: Cross-tenant/cross-owner attempts return 404 (not 403), so attackers can't enumerate IDs
-2. **Automatic injection**: The tenant_id/owner_id is ALWAYS injected on create — users can't forge it in the request body
+2. **Automatic injection**: The tenant_id/owner_id is ALWAYS injected on create - users can't forge it in the request body
 3. **No bypass via direct ID access**: Reading `/api/eleves/123` checks scope even if you know the ID
 4. **Export respects scope**: CSV/XLSX/PDF exports only contain records the user can see
 5. **Bulk create respects scope**: Every item in a bulk request gets the correct tenant_id/owner_id
@@ -737,7 +767,7 @@ generate_urls(
 - No middleware ordering issues
 - Works identically across Django/Flask/FastAPI
 
-You can still use middleware for cross-cutting concerns (CORS, logging, rate limiting) — just move auth logic into the AuthBackend.
+You can still use middleware for cross-cutting concerns (CORS, logging, rate limiting) - just move auth logic into the AuthBackend.
 
 ---
 

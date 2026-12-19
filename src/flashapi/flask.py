@@ -1,4 +1,4 @@
-"""FlashAPI Flask adapter — public entry point."""
+"""FlashAPI Flask adapter - public entry point."""
 
 from flashapi.adapters.flask import register_models
 

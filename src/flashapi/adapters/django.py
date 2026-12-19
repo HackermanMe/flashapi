@@ -2,19 +2,30 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from flashapi.core import importing
 from flashapi.core.access import MAX_BULK_ITEMS, Access, queryable_fields
 from flashapi.core.custom_routes import (
     CustomRoute,
     custom_routes_to_openapi_paths,
     discover_django_views,
 )
-from flashapi.core.response import create_error_response, create_item_response, create_list_response
+from flashapi.core.effects import record_write
+from flashapi.core.operations import FlashAPIError, FlashOperations
+from flashapi.core.problem import MEDIA_TYPE, problem
+from flashapi.core.response import create_item_response, create_list_response
 from flashapi.core.schema import Model, ModelSchema
-from flashapi.core.visibility import export_fields, filter_response, select_fields, writable_fields
+from flashapi.core.visibility import (
+    export_fields,
+    filter_response,
+    select_fields,
+    writable_fields,
+)
 from flashapi.docs.openapi import generate_openapi_schema, get_swagger_html
 from flashapi.features import apply_filters, apply_search, apply_sorting, paginate
 from flashapi.features.health import get_health_check
+from flashapi.features.idempotency import Idempotency, IdempotencyStore, guard_django_view
 from flashapi.inspectors import inspect_model
+from flashapi.storage.cached import CachedStorage
 from flashapi.storage.orm import DjangoORMStorage
 
 if TYPE_CHECKING:
@@ -36,11 +47,13 @@ def generate_urls(
     rate_window: int = 60,
     auth_backend=None,
     trusted_origins: list[str] | None = None,
+    idempotency: bool | IdempotencyStore = False,
 ):
     """Generate Django URL patterns for the given models (spec v1 compliant)."""
     urlpatterns = []
     all_schemas: list[ModelSchema] = []
     access = Access(auth_backend, trusted_origins)
+    guard = Idempotency.from_option(idempotency, auth_backend)
 
     # Webhooks
     webhook = None
@@ -69,6 +82,10 @@ def generate_urls(
     except Exception:
         pass
 
+    operations = FlashOperations(access, audit=audit_log, webhook=webhook, metrics=metrics)
+    global _OPERATIONS
+    _OPERATIONS = operations
+
     for model_entry in models:
         wrapper = model_entry if isinstance(model_entry, Model) else Model(model_entry)
 
@@ -87,7 +104,11 @@ def generate_urls(
         validate_soft_delete(wrapper.model_class, wrapper.soft_delete)
 
         storage = DjangoORMStorage(wrapper.model_class)
+        schema.cache_ttl = wrapper.cache_ttl
+        schema.importable, schema.import_max_rows = wrapper.importable, wrapper.import_max_rows
+        storage = CachedStorage(storage, schema.cache_ttl)
         access.register(schema, storage)
+        operations.register(schema, wrapper.model_class)
         all_schemas.append(schema)
 
         metrics.register_entity(
@@ -102,8 +123,11 @@ def generate_urls(
         patterns = _create_django_views(
             schema, storage, formatter,
             audit_log=audit_log, webhook=webhook, metrics=metrics,
-            auth_backend=auth_backend, access=access,
+            auth_backend=auth_backend, access=access, operations=operations,
         )
+        if guard:
+            for pattern in patterns:
+                pattern.callback = guard_django_view(pattern.callback, guard)
         urlpatterns.extend(patterns)
 
     # Dashboard
@@ -145,6 +169,46 @@ def _create_api_root_view(schemas: list[ModelSchema], docs: bool):
     return [path("", api_root, name="flashapi_root")]
 
 
+_OPERATIONS = None
+
+
+def get_operations() -> FlashOperations:
+    """The operations of the last generate_urls() call: use the models from your own code."""
+    if _OPERATIONS is None:
+        raise RuntimeError("generate_urls() has not run yet")
+    return _OPERATIONS
+
+
+def _problems(view):
+    """A refusal raised by the operations a generated view calls becomes a problem document."""
+    import functools
+
+    @functools.wraps(view)
+    def wrapper(request, *args, **kwargs):
+        try:
+            return view(request, *args, **kwargs)
+        except FlashAPIError as e:
+            return _problem(request, e.message, e.status, e.code, **e.extra)
+
+    return wrapper
+
+
+class FlashAPIErrorMiddleware:
+    """Add 'flashapi.adapters.django.FlashAPIErrorMiddleware' to MIDDLEWARE so that a FlashAPIError
+    raised by your own views becomes a problem document."""
+
+    def __init__(self, get_response) -> None:
+        self.get_response = get_response
+
+    def __call__(self, request):
+        return self.get_response(request)
+
+    def process_exception(self, request, exception):
+        if isinstance(exception, FlashAPIError):
+            return _problem(request, exception.message, exception.status, exception.code, **exception.extra)
+        return None
+
+
 def _register_rate_limit_middleware(rate_limiter) -> None:
     """Store rate_limiter globally for FlashAPIRateLimitMiddleware to pick up."""
     global _RATE_LIMITER
@@ -171,8 +235,9 @@ class FlashAPIRateLimitMiddleware:
 
         if not allowed:
             response = JsonResponse(
-                {"error": "Rate limit exceeded", "status": 429, "retryAfter": reset},
+                problem("Rate limit exceeded", 429, "RATE_LIMITED", instance=request.path, headers=request.headers, retryAfter=reset),
                 status=429,
+                content_type=MEDIA_TYPE,
             )
             response["X-RateLimit-Limit"] = str(_RATE_LIMITER.limit)
             response["X-RateLimit-Remaining"] = "0"
@@ -190,24 +255,28 @@ class FlashAPIRateLimitMiddleware:
         return request.META.get("REMOTE_ADDR", "unknown")
 
 
-def _refused(status: int):
+def _problem(request, message: str, status: int, code: str | None = None, **extra):
     from django.http import JsonResponse
 
-    message = {401: "Authentication required", 403: "Forbidden", 404: "Not found"}[status]
-    return JsonResponse(create_error_response(message, status), status=status)
+    body = problem(message, status, code, instance=request.path, headers=request.headers, **extra)
+    return JsonResponse(body, status=status, content_type=MEDIA_TYPE)
 
 
-def _bad_reference():
-    from django.http import JsonResponse
+def _refused(request, status: int):
+    message, code = {
+        401: ("Authentication required", "AUTHENTICATION_REQUIRED"),
+        403: ("Forbidden", "ACCESS_DENIED"),
+        404: ("Not found", "NOT_FOUND"),
+    }[status]
+    return _problem(request, message, status, code)
 
-    return JsonResponse(create_error_response("Unknown reference", 400), status=400)
+
+def _bad_reference(request):
+    return _problem(request, "Unknown reference", 400, "UNKNOWN_REFERENCE")
 
 
-def _too_many():
-    from django.http import JsonResponse
-
-    message = f"At most {MAX_BULK_ITEMS} items per request"
-    return JsonResponse(create_error_response(message, 400), status=400)
+def _too_many(request):
+    return _problem(request, f"At most {MAX_BULK_ITEMS} items per request", 413, "TOO_MANY_ITEMS")
 
 
 def _create_dashboard_views(metrics, webhook, access):
@@ -222,7 +291,7 @@ def _create_dashboard_views(metrics, webhook, access):
     def dashboard_metrics(request):
         status = access.dashboard_status(request)
         if status:
-            return _refused(status)
+            return _refused(request, status)
         return JsonResponse(metrics.get_metrics(webhook))
 
     return [
@@ -273,6 +342,7 @@ def _create_django_views(
     metrics=None,
     auth_backend=None,
     access=None,
+    operations=None,
 ):
     import json
 
@@ -288,13 +358,12 @@ def _create_django_views(
     entity_name = schema.name
     entity_audit = schema.audit
     supports_soft_delete = schema.soft_delete
-    model_current_user_field = schema.current_user_field
     patterns = []
 
     def _check_auth(request, operation):
         """Returns (user, role, error_response). error_response is None if access granted."""
         user, role, status = access.authorize(request, schema, operation)
-        return user, role, _refused(status) if status else None
+        return user, role, _refused(request, status) if status else None
 
     def _get_scope(user, role):
         """The values a record must have for this user ({} for no restriction)."""
@@ -305,6 +374,12 @@ def _create_django_views(
             return ""
         return auth_backend.get_user_identifier(user)
 
+    def _record(action: str, record: dict, user, old: dict | None = None) -> None:
+        record_write(
+            schema, action, record, old=old, by=_get_performer(user),
+            audit=audit_log, webhook=webhook, metrics=metrics,
+        )
+
     def _broadcast(action: str, record: dict) -> None:
         from flashapi.features.websocket import EVENT_MAP, broadcast_event
         event_type = EVENT_MAP.get(action)
@@ -314,6 +389,7 @@ def _create_django_views(
     # --- List + Create ---
     if "list" in schema.permissions or "create" in schema.permissions:
 
+        @_problems
         def collection_view(request, _table=table, _fields=field_names, _schema=schema,
                             _input=input_fields, _lookup=lookup_field):
             if request.method == "GET" and "list" in _schema.permissions:
@@ -327,14 +403,14 @@ def _create_django_views(
                     page = max(0, int(params.get("page", 0)))
                     size = max(1, min(100, int(params.get("size", 20))))
                 except (ValueError, TypeError):
-                    return JsonResponse(create_error_response("Invalid page or size parameter", 400), status=400)
+                    return _problem(request, "Invalid page or size parameter", 400, "INVALID_PARAMETER")
                 sort = params.get("sort")
                 search = params.get("search")
                 deleted_param = params.get("deleted", "false").lower() == "true"
                 fields_param = params.get("fields")  # Field selection: ?fields=id,name,price
 
                 only_deleted = deleted_param and supports_soft_delete
-                items = storage.list_all(_table, only_deleted=only_deleted)
+                items = storage.cached_list_all(_table, only_deleted=only_deleted)
 
                 scope_filter = _get_scope(user, role)
                 if scope_filter:
@@ -367,46 +443,11 @@ def _create_django_views(
                 try:
                     body = json.loads(request.body)
                 except (json.JSONDecodeError, ValueError):
-                    return JsonResponse(create_error_response("Invalid JSON body", 400), status=400)
-                data = {k: v for k, v in body.items() if k in _input}
+                    return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
+                item = operations.create(_schema.name, body, user=user)
+                return JsonResponse(create_item_response(filter_response(item, _schema), formatter), status=201)
 
-                scope_filter = _get_scope(user, role)
-                if scope_filter:
-                    data.update(scope_filter)
-
-                # Auto-inject current user if current_user_field specified
-                if model_current_user_field and user and auth_backend:
-                    user_id = auth_backend.get_owner_id(user)
-                    if user_id is not None:
-                        # For ForeignKey fields, Django expects field_id
-                        # For non-FK fields, use field directly
-                        # Try FK syntax first (most common case)
-                        try:
-                            storage._model._meta.get_field(model_current_user_field)
-                            field = storage._model._meta.get_field(model_current_user_field)
-                            if field.many_to_one:  # ForeignKey
-                                data[f"{model_current_user_field}_id"] = user_id
-                            else:
-                                data[model_current_user_field] = user_id
-                        except Exception:
-                            # Fallback: assume FK
-                            data[f"{model_current_user_field}_id"] = user_id
-
-                if not access.references_allowed(user, role, _schema, data):
-                    return _bad_reference()
-
-                item = storage.create(_table, data)
-                if metrics:
-                    metrics.record("CREATE", entity_name, str(item.get("id", "")))
-                if audit_log and entity_audit:
-                    audit_log.record("CREATE", entity_name, item.get("id", ""), performed_by=_get_performer(user))
-                if webhook:
-                    webhook.dispatch("CREATE", entity_name, item.get("id", ""), filter_response(item, _schema))
-                _broadcast("CREATE", item)
-                item = filter_response(item, _schema)
-                return JsonResponse(create_item_response(item, formatter), status=201)
-
-            return JsonResponse(create_error_response("Method not allowed", 405), status=405)
+            return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
 
         patterns.append(path(f"{table}/", csrf_exempt(collection_view), name=f"{table}_collection"))
 
@@ -415,36 +456,27 @@ def _create_django_views(
 
         def bulk_create_view(request, _table=table, _input=input_fields, _schema=schema):
             if request.method != "POST":
-                return JsonResponse(create_error_response("Method not allowed", 405), status=405)
+                return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
 
-            user, role, err = _check_auth(request, "create")
+            user, _, err = _check_auth(request, "create")
             if err:
                 return err
 
             try:
                 body = json.loads(request.body)
             except (json.JSONDecodeError, ValueError):
-                return JsonResponse(create_error_response("Invalid JSON body", 400), status=400)
+                return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
             if not isinstance(body, list):
-                return JsonResponse(create_error_response("Request body must be a JSON array", 400), status=400)
+                return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
             if len(body) > MAX_BULK_ITEMS:
-                return _too_many()
+                return _too_many(request)
 
-            scope_filter = _get_scope(user, role)
             succeeded = 0
             failed = 0
             results = []
             for item_data in body:
                 try:
-                    data = {k: v for k, v in item_data.items() if k in _input}
-                    if scope_filter:
-                        data.update(scope_filter)
-                    if not access.references_allowed(user, role, _schema, data):
-                        failed += 1
-                        continue
-                    item = storage.create(_table, data)
-                    item = filter_response(item, _schema)
-                    results.append(item)
+                    results.append(filter_response(operations.create(_schema.name, item_data, user=user), _schema))
                     succeeded += 1
                 except Exception:
                     failed += 1
@@ -457,20 +489,19 @@ def _create_django_views(
             if request.method == "POST":
                 return bulk_create_view(request)
             if request.method == "PUT":
-                user, role, err = _check_auth(request, "update")
+                user, _, err = _check_auth(request, "update")
                 if err:
                     return err
 
                 try:
                     body = json.loads(request.body)
                 except (json.JSONDecodeError, ValueError):
-                    return JsonResponse(create_error_response("Invalid JSON body", 400), status=400)
+                    return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
                 if not isinstance(body, list):
-                    return JsonResponse(create_error_response("Request body must be a JSON array", 400), status=400)
+                    return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
                 if len(body) > MAX_BULK_ITEMS:
-                    return _too_many()
+                    return _too_many(request)
 
-                scope_filter = _get_scope(user, role)
                 succeeded = 0
                 failed = 0
                 results = []
@@ -480,25 +511,9 @@ def _create_django_views(
                         if item_id is None:
                             failed += 1
                             continue
-                        existing = storage.get(_table, item_id, lookup_field=_lf)
-                        if existing is None:
-                            failed += 1
-                            continue
-                        if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                            failed += 1
-                            continue
-                        data = {k: v for k, v in item_data.items() if k in _input and k != _lf}
-                        data = access.writable_on_update(user, role, _schema, data)
-                        if not access.references_allowed(user, role, _schema, data):
-                            failed += 1
-                            continue
-                        item = storage.update(_table, item_id, data, lookup_field=_lf) if data else existing
-                        if item:
-                            item = filter_response(item, _schema)
-                            results.append(item)
-                            succeeded += 1
-                        else:
-                            failed += 1
+                        data = {k: v for k, v in item_data.items() if k != _lf}
+                        results.append(filter_response(operations.update(_schema.name, item_id, data, user=user), _schema))
+                        succeeded += 1
                     except Exception:
                         failed += 1
                 return JsonResponse({
@@ -507,36 +522,25 @@ def _create_django_views(
                 }, status=200)
 
             if request.method == "DELETE":
-                user, role, err = _check_auth(request, "delete")
+                user, _, err = _check_auth(request, "delete")
                 if err:
                     return err
 
                 try:
                     body = json.loads(request.body)
                 except (json.JSONDecodeError, ValueError):
-                    return JsonResponse(create_error_response("Invalid JSON body", 400), status=400)
+                    return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
                 if not isinstance(body, list):
-                    return JsonResponse(create_error_response("Request body must be a JSON array", 400), status=400)
+                    return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
                 if len(body) > MAX_BULK_ITEMS:
-                    return _too_many()
+                    return _too_many(request)
 
-                scope_filter = _get_scope(user, role)
                 succeeded = 0
                 failed = 0
                 for item_id in body:
                     try:
-                        existing = storage.get(_table, item_id, lookup_field=_lf)
-                        if existing is None:
-                            failed += 1
-                            continue
-                        if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                            failed += 1
-                            continue
-                        deleted = storage.delete(_table, item_id, soft=supports_soft_delete, lookup_field=_lf)
-                        if deleted:
-                            succeeded += 1
-                        else:
-                            failed += 1
+                        operations.delete(_schema.name, item_id, user=user)
+                        succeeded += 1
                     except Exception:
                         failed += 1
                 return JsonResponse({
@@ -544,27 +548,26 @@ def _create_django_views(
                     "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
                 }, status=200)
 
-            return JsonResponse(create_error_response("Method not allowed", 405), status=405)
+            return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
 
         patterns.append(path(f"{table}/bulk/", csrf_exempt(bulk_view), name=f"{table}_bulk"))
 
     elif "update" in schema.permissions or "delete" in schema.permissions:
         def bulk_view(request, _table=table, _input=input_fields, _schema=schema, _lf=lookup_field):
             if request.method == "PUT" and "update" in schema.permissions:
-                user, role, err = _check_auth(request, "update")
+                user, _, err = _check_auth(request, "update")
                 if err:
                     return err
 
                 try:
                     body = json.loads(request.body)
                 except (json.JSONDecodeError, ValueError):
-                    return JsonResponse(create_error_response("Invalid JSON body", 400), status=400)
+                    return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
                 if not isinstance(body, list):
-                    return JsonResponse(create_error_response("Request body must be a JSON array", 400), status=400)
+                    return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
                 if len(body) > MAX_BULK_ITEMS:
-                    return _too_many()
+                    return _too_many(request)
 
-                scope_filter = _get_scope(user, role)
                 succeeded = 0
                 failed = 0
                 results = []
@@ -574,25 +577,9 @@ def _create_django_views(
                         if item_id is None:
                             failed += 1
                             continue
-                        existing = storage.get(_table, item_id, lookup_field=_lf)
-                        if existing is None:
-                            failed += 1
-                            continue
-                        if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                            failed += 1
-                            continue
-                        data = {k: v for k, v in item_data.items() if k in _input and k != _lf}
-                        data = access.writable_on_update(user, role, _schema, data)
-                        if not access.references_allowed(user, role, _schema, data):
-                            failed += 1
-                            continue
-                        item = storage.update(_table, item_id, data, lookup_field=_lf) if data else existing
-                        if item:
-                            item = filter_response(item, _schema)
-                            results.append(item)
-                            succeeded += 1
-                        else:
-                            failed += 1
+                        data = {k: v for k, v in item_data.items() if k != _lf}
+                        results.append(filter_response(operations.update(_schema.name, item_id, data, user=user), _schema))
+                        succeeded += 1
                     except Exception:
                         failed += 1
                 return JsonResponse({
@@ -601,36 +588,25 @@ def _create_django_views(
                 }, status=200)
 
             if request.method == "DELETE" and "delete" in schema.permissions:
-                user, role, err = _check_auth(request, "delete")
+                user, _, err = _check_auth(request, "delete")
                 if err:
                     return err
 
                 try:
                     body = json.loads(request.body)
                 except (json.JSONDecodeError, ValueError):
-                    return JsonResponse(create_error_response("Invalid JSON body", 400), status=400)
+                    return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
                 if not isinstance(body, list):
-                    return JsonResponse(create_error_response("Request body must be a JSON array", 400), status=400)
+                    return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
                 if len(body) > MAX_BULK_ITEMS:
-                    return _too_many()
+                    return _too_many(request)
 
-                scope_filter = _get_scope(user, role)
                 succeeded = 0
                 failed = 0
                 for item_id in body:
                     try:
-                        existing = storage.get(_table, item_id, lookup_field=_lf)
-                        if existing is None:
-                            failed += 1
-                            continue
-                        if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                            failed += 1
-                            continue
-                        deleted = storage.delete(_table, item_id, soft=supports_soft_delete, lookup_field=_lf)
-                        if deleted:
-                            succeeded += 1
-                        else:
-                            failed += 1
+                        operations.delete(_schema.name, item_id, user=user)
+                        succeeded += 1
                     except Exception:
                         failed += 1
                 return JsonResponse({
@@ -638,9 +614,50 @@ def _create_django_views(
                     "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
                 }, status=200)
 
-            return JsonResponse(create_error_response("Method not allowed", 405), status=405)
+            return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
 
         patterns.append(path(f"{table}/bulk/", csrf_exempt(bulk_view), name=f"{table}_bulk"))
+
+    # --- Import ---
+    if schema.importable and "create" in schema.permissions:
+        from django.http import HttpResponse
+
+        def import_refused(request, e: importing.ImportRefused):
+            return _problem(request, e.message, e.status, e.code)
+
+        def import_template_view(request, _table=table):
+            if request.method != "GET":
+                return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
+            _, _, err = _check_auth(request, "create")
+            if err:
+                return err
+            fmt = request.GET.get("format", "csv").lower()
+            try:
+                content, content_type = importing.template(schema, fmt)
+            except importing.ImportRefused as e:
+                return import_refused(request, e)
+            response = HttpResponse(content, content_type=content_type)
+            response["Content-Disposition"] = f'attachment; filename="{_table}-template.{fmt}"'
+            return response
+
+        def import_view(request):
+            if request.method != "POST":
+                return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
+            user, _, err = _check_auth(request, "create")
+            if err:
+                return err
+            upload = request.FILES.get("file")
+            try:
+                status, body, content_type = importing.handle(
+                    operations, schema, user, None if upload is None else upload.read(),
+                    "" if upload is None else upload.name or "", request.GET,
+                )
+            except importing.ImportRefused as e:
+                return import_refused(request, e)
+            return HttpResponse(body, status=status, content_type=content_type)
+
+        patterns.append(path(f"{table}/import/template/", import_template_view, name=f"{table}_import_template"))
+        patterns.append(path(f"{table}/import/", csrf_exempt(import_view), name=f"{table}_import"))
 
     # --- Export ---
     if "list" in schema.permissions:
@@ -648,17 +665,15 @@ def _create_django_views(
 
         def export_view(request, _table=table, _schema=schema):
             if request.method != "GET":
-                return JsonResponse(create_error_response("Method not allowed", 405), status=405)
+                return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
 
-            user, role, err = _check_auth(request, "list")
+            user, role, err = _check_auth(request, "export")
             if err:
                 return err
 
             fmt = request.GET.get("format", "csv").lower()
             if fmt not in EXPORTERS:
-                return JsonResponse(
-                    create_error_response(f"Unsupported format: {fmt}. Use csv, xlsx, or pdf", 400), status=400,
-                )
+                return _problem(request, f"Unsupported format: {fmt}. Use csv, xlsx, or pdf", 400, "FORMAT_UNAVAILABLE")
             items = storage.list_all(_table)
 
             scope_filter = _get_scope(user, role)
@@ -670,17 +685,13 @@ def _create_django_views(
             if requested:
                 fields = [f for f in requested.split(",") if f in all_fields]
                 if not fields:
-                    return JsonResponse(
-                        create_error_response(f"No valid fields. Available: {', '.join(all_fields)}", 400), status=400,
-                    )
+                    return _problem(request, f"No valid fields. Available: {', '.join(all_fields)}", 400, "INVALID_PARAMETER")
             else:
                 fields = all_fields
             try:
                 content = EXPORTERS[fmt](items, fields)
             except ImportError as e:
-                return JsonResponse(
-                    create_error_response(str(e), 400), status=400,
-                )
+                return _problem(request, str(e), 400, "FORMAT_UNAVAILABLE")
             response = HttpResponse(content, content_type=CONTENT_TYPES[fmt])
             response["Content-Disposition"] = f'attachment; filename="{_table}.{fmt}"'
             return response
@@ -690,6 +701,7 @@ def _create_django_views(
     # --- Detail (read, update, delete) ---
     if any(op in schema.permissions for op in ["read", "update", "delete"]):
 
+        @_problems
         def detail_view(request, item_id, _table=table, _fields=field_names, _schema=schema,
                         _input=input_fields, _lookup=lookup_field):
             if request.method == "GET" and "read" in _schema.permissions:
@@ -697,13 +709,13 @@ def _create_django_views(
                 if err:
                     return err
 
-                item = storage.get(_table, item_id, lookup_field=_lookup)
+                item = storage.cached_get(_table, item_id, lookup_field=_lookup)
                 if item is None:
-                    return JsonResponse(create_error_response("Not found", 404), status=404)
+                    return _problem(request, "Not found", 404, "NOT_FOUND")
 
                 scope_filter = _get_scope(user, role)
                 if scope_filter and not all(item.get(k) == v for k, v in scope_filter.items()):
-                    return JsonResponse(create_error_response("Not found", 404), status=404)
+                    return _problem(request, "Not found", 404, "NOT_FOUND")
 
                 item = filter_response(item, _schema)
 
@@ -723,59 +735,20 @@ def _create_django_views(
                 try:
                     body = json.loads(request.body)
                 except (json.JSONDecodeError, ValueError):
-                    return JsonResponse(create_error_response("Invalid JSON body", 400), status=400)
+                    return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
 
-                old_item = storage.get(_table, item_id, lookup_field=_lookup)
-                if old_item is None:
-                    return JsonResponse(create_error_response("Not found", 404), status=404)
-
-                scope_filter = _get_scope(user, role)
-                if scope_filter and not all(old_item.get(k) == v for k, v in scope_filter.items()):
-                    return JsonResponse(create_error_response("Not found", 404), status=404)
-
-                data = {k: v for k, v in body.items() if k in _input}
-                data = access.writable_on_update(user, role, _schema, data)
-                if not access.references_allowed(user, role, _schema, data):
-                    return _bad_reference()
-                item = storage.update(_table, item_id, data, lookup_field=_lookup) if data else old_item
-                if item is None:
-                    return JsonResponse(create_error_response("Not found", 404), status=404)
-                if metrics:
-                    metrics.record("UPDATE", entity_name, str(item_id))
-                if audit_log and entity_audit:
-                    audit_log.record("UPDATE", entity_name, old_item.get("id", item_id), performed_by=_get_performer(user), old_data=old_item, new_data=item)
-                if webhook:
-                    webhook.dispatch("UPDATE", entity_name, item_id, filter_response(item, _schema))
-                _broadcast("UPDATE", item)
-                item = filter_response(item, _schema)
-                return JsonResponse(create_item_response(item, formatter))
+                item = operations.update(_schema.name, item_id, body, user=user)
+                return JsonResponse(create_item_response(filter_response(item, _schema), formatter))
 
             if request.method == "DELETE" and "delete" in _schema.permissions:
                 user, role, err = _check_auth(request, "delete")
                 if err:
                     return err
 
-                existing = storage.get(_table, item_id, lookup_field=_lookup)
-                if existing is None:
-                    return JsonResponse(create_error_response("Not found", 404), status=404)
-
-                scope_filter = _get_scope(user, role)
-                if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                    return JsonResponse(create_error_response("Not found", 404), status=404)
-
-                deleted = storage.delete(_table, item_id, soft=supports_soft_delete, lookup_field=_lookup)
-                if not deleted:
-                    return JsonResponse(create_error_response("Not found", 404), status=404)
-                if metrics:
-                    metrics.record("DELETE", entity_name, str(item_id))
-                if audit_log and entity_audit:
-                    audit_log.record("DELETE", entity_name, existing.get("id", item_id), performed_by=_get_performer(user))
-                if webhook:
-                    webhook.dispatch("DELETE", entity_name, item_id, {})
-                _broadcast("DELETE", existing)
+                operations.delete(_schema.name, item_id, user=user)
                 return HttpResponse(status=204)
 
-            return JsonResponse(create_error_response("Method not allowed", 405), status=405)
+            return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
 
         if lookup_field == "id":
             patterns.append(path(f"{table}/<int:item_id>/", csrf_exempt(detail_view), name=f"{table}_detail"))
@@ -785,21 +758,16 @@ def _create_django_views(
     # --- Restore (only if soft_delete) ---
     if "delete" in schema.permissions and supports_soft_delete:
 
+        @_problems
         def restore_view(request, item_id, _table=table, _lookup=lookup_field):
             if request.method != "POST":
-                return JsonResponse(create_error_response("Method not allowed", 405), status=405)
+                return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
 
-            user, role, err = _check_auth(request, "delete")
+            user, _, err = _check_auth(request, "delete")
             if err:
                 return err
 
-            record = access.may_restore(user, role, schema, item_id, _lookup)
-            if record is None:
-                return _refused(404)
-            restored = storage.restore(_table, item_id, lookup_field=_lookup)
-            if not restored:
-                return JsonResponse(create_error_response("Not found", 404), status=404)
-            _broadcast("RESTORE", record)
+            operations.restore(schema.name, item_id, user=user)
             return HttpResponse(status=204)
 
         if lookup_field == "id":
@@ -812,17 +780,17 @@ def _create_django_views(
 
         def history_view(request, item_id, _table=table, _entity=entity_name, _audit=audit_log):
             if request.method != "GET":
-                return JsonResponse(create_error_response("Method not allowed", 405), status=405)
+                return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
 
             user, role, err = _check_auth(request, "read")
             if err:
                 return err
 
             if _audit is None:
-                return JsonResponse(create_error_response("Audit not enabled", 404), status=404)
+                return _problem(request, "Audit not enabled", 404, "FEATURE_DISABLED")
             history = access.history(user, role, schema, item_id, _audit)
             if history is None:
-                return _refused(404)
+                return _refused(request, 404)
             return JsonResponse({"data": history}, safe=False)
 
         if lookup_field == "id":
@@ -841,11 +809,11 @@ def _create_health_views():
     health_check = get_health_check()
 
     def liveness_view(request):
-        """Liveness probe — is the application running?"""
+        """Liveness probe - is the application running?"""
         return JsonResponse(health_check.liveness())
 
     def readiness_view(request):
-        """Readiness probe — is the application ready to serve traffic?"""
+        """Readiness probe - is the application ready to serve traffic?"""
         data, status_code = health_check.readiness()
         return JsonResponse(data, status=status_code)
 

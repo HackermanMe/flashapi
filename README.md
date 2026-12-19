@@ -22,9 +22,9 @@
 
 ---
 
-FlashAPI generates a full REST API with CRUD, pagination, filtering, sorting, full-text search, relations, soft delete, bulk operations, export, audit trail, webhooks, rate limiting, **idempotency keys**, **cache layer**, **currentUser auto-injection**, and a live dashboard — from your existing models, in one line.
+FlashAPI generates a full REST API with CRUD, pagination, filtering, sorting, full-text search, relations, soft delete, bulk operations, export, audit trail, webhooks, rate limiting, **idempotency keys**, **cache layer**, **currentUser auto-injection**, and a live dashboard - from your existing models, in one line.
 
-Part of the **FlashAPI Ecosystem** — ensuring SDK client compatibility across all backends (Python, Java Spring, Node.js).
+Part of the **FlashAPI Ecosystem** - ensuring SDK client compatibility across all backends (Python, Java Spring, Node.js).
 
 **New in 0.4.0:** Idempotency keys (prevent double-click/retry duplicates), cache layer with graceful fallback, currentUserField auto-injection, and audit enabled by default.
 
@@ -36,6 +36,7 @@ Part of the **FlashAPI Ecosystem** — ensuring SDK client compatibility across 
 |-----|-------------|
 | **[Integration Guide](docs/integration.md)** | Where to put FlashAPI in your project, new vs existing project |
 | **[Features](docs/features.md)** | CRUD, pagination, soft delete, bulk, export, audit, webhooks, rate limiting, dashboard |
+| **[Import](docs/import.md)** | Fill a table from a CSV or XLSX file: template, dry run, report per row |
 | **[Relations](docs/relations.md)** | Nested routes, expand, how relations are detected |
 | **[Customization](docs/customization.md)** | Base path, Model wrapper, response format, feature toggles |
 | **[Authentication](docs/authentication.md)** | AuthBackend interface, access control, multi-tenancy, scope, full examples |
@@ -109,7 +110,7 @@ app = FastAPI(title="My App")
 async def health():
     return {"ok": True}
 
-# Mount FlashAPI — all routes under /api by default
+# Mount FlashAPI: all routes under /api by default
 flash = FlashAPI(models=[Product, Order])
 app.mount("/api", flash.app)
 ```
@@ -141,7 +142,7 @@ All responses follow a consistent format:
 {"data": {"id": 1, "name": "Laptop", "price": 999.99}}
 
 // Error
-{"error": "Not found", "status": 404}
+{"type": "about:blank", "title": "Not Found", "status": 404, "detail": "Not found", "code": "NOT_FOUND", "error": "Not found"}  // application/problem+json, see docs/errors.md
 ```
 
 ---
@@ -202,11 +203,19 @@ FlashAPI(
     rate_window=60,         # 60 seconds window
 )
 
-# Enable idempotency (prevents duplicate operations from double-click/retry)
-# Client sends: Idempotency-Key: <uuid> header
-# Same key + same request → returns stored response (no duplicate created)
+# Execute a repeated write only once (double click, network retry): off by default.
+# The client sends an Idempotency-Key header. Same key and same request: the stored answer is returned.
+# Same key, other request: 422. First request still running: 409. A key belongs to its user and tenant.
+FlashAPI(models=[Order], idempotency=True)  # in memory
 
-# Enable cache layer (graceful fallback if Redis down)
+# Keep the keys across restarts
+from flashapi.features.idempotency import SQLiteIdempotencyStore
+FlashAPI(models=[Order], idempotency=SQLiteIdempotencyStore("idempotency.db"))
+
+# Cache the GET responses of a model: off by default, emptied by every write made through the API
+FlashAPI(models=[Model(Product, cache=True, cache_ttl=300)])
+
+# The cache is in memory. Share it between instances with Redis (a Redis failure does not break requests)
 from flashapi.features.cache import CacheLayer, RedisCache, register_cache
 register_cache(CacheLayer(RedisCache(host='localhost')))
 ```
@@ -277,7 +286,7 @@ See [Custom Logic docs](docs/custom-logic.md) for patterns and decision guide.
 - **Standardized.** One SDK client works seamlessly across backends.
 - **Zero intrusion.** Does not modify your models, migrations, or existing code.
 - **Composable.** Use it for 2 models or 20. Mix with custom endpoints freely.
-- **Auth-agnostic.** Plug in any auth stack (OAuth2, JWT, session, OTP, magic links). FlashAPI never handles login/crypto — it only consumes auth decisions.
+- **Auth-agnostic.** Plug in any auth stack (OAuth2, JWT, session, OTP, magic links). FlashAPI never handles login/crypto - it only consumes auth decisions.
 - **Multi-tenant ready.** Built-in tenant/owner data isolation with zero custom code.
 - **Framework-native.** Generates standard routes. No lock-in, no proprietary runtime.
 

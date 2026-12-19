@@ -1,4 +1,4 @@
-"""Webhook dispatcher — async delivery with retry."""
+"""Webhook dispatcher - async delivery with retry."""
 
 from __future__ import annotations
 

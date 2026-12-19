@@ -25,12 +25,12 @@ class AuthBackend(ABC):
         """Return the user's role as a string.
 
         Built-in roles (ordered by privilege):
-          - "public"        — no authentication required
-          - "authenticated" — any logged-in user
-          - "staff"         — elevated privileges
-          - "admin"         — full access, bypasses scopes
+          - "public"        - no authentication required
+          - "authenticated" - any logged-in user
+          - "staff"         - elevated privileges
+          - "admin"         - full access, bypasses scopes
 
-        Custom roles are supported — they're matched literally against `access` config.
+        Custom roles are supported - they're matched literally against `access` config.
         """
         return "authenticated"
 
@@ -48,6 +48,15 @@ class AuthBackend(ABC):
         """
         return getattr(user, "pk", None) or getattr(user, "id", None)
 
+    def get_permissions(self, user) -> set[str]:
+        """Return the permissions of the user, such as {"INVOICE_READ", "INVOICE_WRITE"}.
+
+        Use them as values of a model's access=: Model(Invoice, access={"write": "INVOICE_WRITE"}).
+        The default is the role alone. This runs for every checked request: cache a slow directory.
+        If it raises, access is denied.
+        """
+        return {self.get_role(user)}
+
     def get_user_identifier(self, user) -> str:
         """Return a display identifier for audit trail (e.g., username, email).
 
@@ -64,42 +73,62 @@ class AuthBackend(ABC):
 ROLE_HIERARCHY = ["public", "authenticated", "staff", "admin"]
 
 
-def check_access(user_role: str, required_access: str | dict | bool | None, operation: str) -> bool:
-    """Check if a user role satisfies the required access for an operation.
+# Operations that share a requirement: {"read": ...} covers list and read, {"write": ...} the three writes
+_GROUP = {"list": "read", "create": "write", "update": "write", "delete": "write"}
+
+
+def _required(access, operation: str):
+    """The requirement of an operation: itself, then its group, then "*", then any logged-in user."""
+    if not isinstance(access, dict):
+        return access
+    for key in (operation, _GROUP.get(operation), "*"):
+        if key in access:
+            return access[key]
+    return "authenticated"
+
+
+def _satisfied(required, held: set[str]) -> bool:
+    if required is None or required is True or required == "public":
+        return True
+    if required is False:
+        return "admin" in held
+    if isinstance(required, str):
+        if required in ROLE_HIERARCHY:
+            level = ROLE_HIERARCHY.index(required)
+            return any(p in ROLE_HIERARCHY and ROLE_HIERARCHY.index(p) >= level for p in held)
+        return required in held or "admin" in held  # a permission of your own: an administrator holds them all
+    return any(_satisfied(r, held) for r in required) if required else _satisfied("authenticated", held)
+
+
+def check_access(
+    user_role: str,
+    required_access: str | list | dict | bool | None,
+    operation: str,
+    permissions: set[str] | None = None,
+) -> bool:
+    """Check if a user satisfies the access required for an operation.
 
     Args:
         user_role: The role of the current user ("public" if unauthenticated).
-        required_access: The access requirement, can be:
-            - None or "public" or True: no restriction
-            - "authenticated", "staff", "admin": minimum role required
-            - dict mapping operation -> role: per-operation control
-            - False: block all access
-        operation: The CRUD operation being performed ("list", "read", "create", "update", "delete").
+        required_access: What the model asks for. A role ("authenticated", "staff", "admin"), a permission
+            of your own ("INVOICE_WRITE"), a list of those (any of them is enough), None / "public" / True
+            for no restriction, False for administrators only, or a dict mapping an operation to one of
+            those. In a dict an operation falls back to its group ("read" for list and read, "write" for
+            create, update and delete), then to "*", then to "authenticated".
+        operation: "list", "read", "create", "update", "delete", "export" or one of your own.
+        permissions: What the auth backend says the user holds (the role is always counted too).
 
-    Returns:
-        True if access is granted, False otherwise.
+    "export" needs the access of "list" and, when the dict declares an "export" key, that one as well.
 
     """
-    if required_access is None or required_access is True or required_access == "public":
-        return True
-
-    if required_access is False:
-        return user_role == "admin"
-
-    if isinstance(required_access, dict):
-        op_access = required_access.get(operation, "authenticated")
-        return check_access(user_role, op_access, operation)
-
-    if isinstance(required_access, str):
-        if required_access not in ROLE_HIERARCHY:
-            return user_role in (required_access, "admin")
-        required_level = ROLE_HIERARCHY.index(required_access)
-        if user_role not in ROLE_HIERARCHY:
+    held = {user_role, *(permissions or ())}
+    if operation == "export":
+        if not _satisfied(_required(required_access, "list"), held):
             return False
-        user_level = ROLE_HIERARCHY.index(user_role)
-        return user_level >= required_level
-
-    return False
+        return not isinstance(required_access, dict) or "export" not in required_access or _satisfied(
+            required_access["export"], held,
+        )
+    return _satisfied(_required(required_access, operation), held)
 
 
 def get_scope_filter(

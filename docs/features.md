@@ -15,6 +15,7 @@
 - [Soft Delete & Restore](#soft-delete--restore)
 - [Bulk Operations](#bulk-operations)
 - [Export](#export)
+- [Import](import.md)
 - [Audit Trail](#audit-trail)
 - [Webhooks](#webhooks)
 - [Rate Limiting](#rate-limiting)
@@ -52,7 +53,7 @@ Response (200):
 }
 ```
 
-This gives a discoverable entry point — any client can `GET /api/` and know what's available.
+This gives a discoverable entry point - any client can `GET /api/` and know what's available.
 
 ---
 
@@ -135,9 +136,9 @@ Response (200):
 
 ### Error Response
 
-All errors follow the same format:
+All errors are problem documents (RFC 9457, `application/problem+json`). See [errors.md](errors.md).
 ```json
-{"error": "Not found", "status": 404}
+{"type": "about:blank", "title": "Not Found", "status": 404, "detail": "Not found", "code": "NOT_FOUND", "error": "Not found"}
 ```
 
 ### Delete (DELETE)
@@ -279,18 +280,18 @@ class Eleve(Base):
     deleted_at = Column(DateTime, nullable=True)  # Required for soft delete
 ```
 
-**If `soft_delete=True` but the model has no `deleted_at` field**, FlashAPI raises a `FlashAPIConfigError` at startup with a clear message indicating which field to add. The server will not start until the model is corrected — this prevents silent data loss.
+**If `soft_delete=True` but the model has no `deleted_at` field**, FlashAPI raises a `FlashAPIConfigError` at startup with a clear message indicating which field to add. The server will not start until the model is corrected - this prevents silent data loss.
 
 ```
 flashapi.core.schema.FlashAPIConfigError: Model "Eleve" has soft_delete=True but no 'deleted_at' field. Add:
     deleted_at = models.DateTimeField(null=True, blank=True)
 ```
 
-For Pydantic/dataclass models (auto storage), FlashAPI manages the `deleted_at` column internally — you don't need to declare it.
+For Pydantic/dataclass models (auto storage), FlashAPI manages the `deleted_at` column internally - you don't need to declare it.
 
 ### Cascade and soft delete
 
-Soft delete sets `deleted_at = now()` — it does NOT trigger `on_delete=CASCADE`:
+Soft delete sets `deleted_at = now()` - it does NOT trigger `on_delete=CASCADE`:
 
 | Action | CASCADE triggered? | Explanation |
 |--------|-------------------|-------------|
@@ -299,8 +300,8 @@ Soft delete sets `deleted_at = now()` — it does NOT trigger `on_delete=CASCADE
 | Delete via Django Admin | **Yes** | Admin does `.delete()` (hard delete) |
 
 **Consequences:**
-- Soft-deleting a `Classe` does NOT soft-delete its `Eleves` — they remain visible
-- If you hard-delete a `Classe` (via admin or `soft_delete=False`), all `Eleves` with `on_delete=CASCADE` are permanently removed — even those that were soft-deleted
+- Soft-deleting a `Classe` does NOT soft-delete its `Eleves` - they remain visible
+- If you hard-delete a `Classe` (via admin or `soft_delete=False`), all `Eleves` with `on_delete=CASCADE` are permanently removed - even those that were soft-deleted
 - FlashAPI does NOT cascade soft deletes. If you need that, implement it in signals/hooks
 
 **Recommendation:** if a parent uses `soft_delete=True`, protect children from accidental cascade:
@@ -549,7 +550,7 @@ urlpatterns = [
 ```
 
 ```python
-# settings.py — add the middleware
+# settings.py: add the middleware
 MIDDLEWARE = [
     "flashapi.adapters.django.FlashAPIRateLimitMiddleware",
     # ... other middleware
@@ -567,7 +568,7 @@ X-RateLimit-Reset: 45
 ### When exceeded (429)
 
 ```json
-{"error": "Rate limit exceeded", "status": 429, "retryAfter": 45}
+{"type": "about:blank", "title": "Too Many Requests", "status": 429, "detail": "Rate limit exceeded", "code": "RATE_LIMITED", "retryAfter": 45, "error": "Rate limit exceeded"}
 ```
 
 | Parameter | Default | Description |
@@ -669,12 +670,12 @@ class Campagne(BaseModel):
     created_at: str = Field(default="", json_schema_extra={"flash": {"auto": "datetime"}})
 ```
 
-POST `/api/campagnes` body — only writable fields:
+POST `/api/campagnes` body - only writable fields:
 ```json
 {"label": "Summer Sale", "date_debut": "2026-06-01", "date_fin": "2026-08-31"}
 ```
 
-Response — includes auto-generated fields:
+Response - includes auto-generated fields:
 ```json
 {
   "data": {
@@ -688,7 +689,7 @@ Response — includes auto-generated fields:
 }
 ```
 
-Bulk create works the same — each item gets its own unique generated values.
+Bulk create works the same - each item gets its own unique generated values.
 
 ### SQLAlchemy
 
@@ -707,7 +708,7 @@ class Order(Base):
     label = Column(String, nullable=False)
 ```
 
-No annotation needed — FlashAPI detects the callable default and handles it.
+No annotation needed - FlashAPI detects the callable default and handles it.
 
 ### Django
 
@@ -733,8 +734,8 @@ POST body attendu (seuls les champs writable) :
 ```
 
 Champs exclus automatiquement de l'input :
-- `tracking_id` — a un `default=uuid.uuid4` (callable) ET est `primary_key=True`
-- `date_generation` — a `auto_now_add=True`
+- `tracking_id` - a un `default=uuid.uuid4` (callable) ET est `primary_key=True`
+- `date_generation` - a `auto_now_add=True`
 
 **Règle Django :** un champ est exclu de l'input si au moins une de ces conditions est vraie :
 1. C'est un `AutoField` / `BigAutoField` (l'ID auto-incrémenté classique)
@@ -743,7 +744,7 @@ Champs exclus automatiquement de l'input :
 4. Il a `auto_now=True` (date de mise à jour)
 5. Il a un `default=callable` (ex: `default=uuid.uuid4`, `default=timezone.now`)
 
-**Important :** pour qu'un `UUIDField` soit exclu, il doit avoir `default=uuid.uuid4` (ou un autre callable). Un UUID sans default ne sera pas auto-généré — c'est à vous de le fournir.
+**Important :** pour qu'un `UUIDField` soit exclu, il doit avoir `default=uuid.uuid4` (ou un autre callable). Un UUID sans default ne sera pas auto-généré - c'est à vous de le fournir.
 
 ```python
 # Auto-exclu (a un default callable + primary_key)
@@ -752,7 +753,7 @@ tracking_id = models.UUIDField(default=uuid.uuid4, primary_key=True)
 # Auto-exclu (a un default callable, même sans être PK)
 ref_code = models.UUIDField(default=uuid.uuid4, unique=True)
 
-# PAS exclu (pas de default callable — vous devez le fournir)
+# PAS exclu (pas de default callable: vous devez le fournir)
 external_id = models.UUIDField(unique=True)
 ```
 
@@ -811,7 +812,7 @@ class Bulletin(Base):
     eleve_id = Column(UUID(as_uuid=True), ForeignKey("eleves.tracking_id"))
 ```
 
-Le type `UUID` de la colonne `eleve_id` est détecté automatiquement — pas besoin de configuration supplémentaire.
+Le type `UUID` de la colonne `eleve_id` est détecté automatiquement - pas besoin de configuration supplémentaire.
 
 ### Résumé
 

@@ -109,7 +109,7 @@ from models import CategorieMenu, Plat, Client, TableRestaurant, Commande, Ligne
 # Create tables
 Base.metadata.create_all(bind=engine)
 
-# FlashAPI — one line
+# FlashAPI: one line
 app = FlashAPI(
     models=[
         CategorieMenu,
@@ -528,19 +528,19 @@ urlpatterns = [
     path("admin/", admin.site.urls),
     path("api/", include(generate_urls(
         models=[
-            # Reference data — public read, admin write
+            # Reference data - public read, admin write
             Model(AnneeScolaire,
                   access={"list": "public", "read": "public", "create": "admin", "update": "admin", "delete": "admin"}),
             Model(Niveau, plural="niveaux",
                   access={"list": "public", "read": "public", "create": "admin", "update": "admin", "delete": "admin"}),
 
-            # School-scoped — staff+ can CRUD, isolated per school
+            # School-scoped - staff+ can CRUD, isolated per school
             Model(Classe, access="staff", scope="tenant", tenant_field="ecole_id"),
             Model(Enseignant, access="staff", scope="tenant", tenant_field="ecole_id"),
             Model(Eleve, access="staff", scope="tenant", tenant_field="ecole_id",
                   soft_delete=True, audit=True),
 
-            # Notes — isolated by school AND teacher
+            # Notes - isolated by school AND teacher
             Model(Note, access="authenticated", scope="both",
                   tenant_field="ecole_id", owner_field="enseignant_id", audit=True),
         ],
@@ -551,7 +551,7 @@ urlpatterns = [
 
 **Generated endpoints:**
 ```
-GET          /api/                              (API Root — resource index)
+GET          /api/                              (API Root - resource index)
 GET/POST     /api/anneescolaires/              (public read, admin write)
 GET/PUT/DEL  /api/anneescolaires/{id}/
 GET/POST     /api/niveaux/                     (public read, admin write)
@@ -574,19 +574,19 @@ GET          /api/docs/                        (Swagger UI)
 
 **Usage examples:**
 ```bash
-# Public — anyone can list school years (no auth needed)
+# Public: anyone can list school years (no auth needed)
 curl http://localhost:8000/api/anneescolaires/
 
-# Director (staff, ecole_id=1) lists students — sees only their school
+# Director (staff, ecole_id=1) lists students: sees only their school
 curl -H "Cookie: sessionid=directeur_session" http://localhost:8000/api/eleves/
 
-# Director creates a student — ecole_id=1 auto-injected
+# Director creates a student: ecole_id=1 auto-injected
 curl -X POST -H "Cookie: sessionid=directeur_session" \
   -H "Content-Type: application/json" \
   -d '{"matricule": "E001", "nom": "Dupont", "prenom": "Marie", "date_naissance": "2010-05-15", "sexe": "F"}' \
   http://localhost:8000/api/eleves/
 
-# Teacher (authenticated, ecole_id=1) lists notes — sees only their own notes
+# Teacher (authenticated, ecole_id=1) lists notes: sees only their own notes
 curl -H "Cookie: sessionid=teacher_session" http://localhost:8000/api/notes/
 
 # Teacher from school 2 cannot see school 1's students → 404
@@ -805,9 +805,9 @@ class SaaSAuth(AuthBackend):
 
     def get_role(self, user):
         if user.is_superuser:
-            return "admin"          # Platform admin — sees all orgs
+            return "admin"          # Platform admin - sees all orgs
         if user.is_staff:
-            return "staff"          # Org admin — manages their org
+            return "staff"          # Org admin - manages their org
         return "authenticated"      # Regular member
 
     def get_tenant_id(self, user):
@@ -882,7 +882,7 @@ curl -H "Cookie: sessionid=alice_session" http://localhost:8000/api/notification
 
 ## Minimal API (dataclass)
 
-The simplest possible FlashAPI usage — no framework knowledge needed:
+The simplest possible FlashAPI usage - no framework knowledge needed:
 
 ```python
 # main.py
@@ -907,7 +907,7 @@ pip install flashapi[fastapi]
 uvicorn main:app --reload
 ```
 
-Open `http://localhost:8000/docs` — full CRUD for Todo and Note is ready.
+Open `http://localhost:8000/docs` - full CRUD for Todo and Note is ready.
 
 ---
 

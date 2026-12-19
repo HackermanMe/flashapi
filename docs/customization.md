@@ -212,7 +212,7 @@ Model(Order, access="authenticated", scope="owner", owner_field="user_id")  # Au
 Model(Eleve, soft_delete=True, audit=True, access="staff", scope="tenant", tenant_field="ecole_id")
 ```
 
-**Note:** `readonly=True` and `only=[...]` are mutually exclusive — use one or the other.
+**Note:** `readonly=True` and `only=[...]` are mutually exclusive - use one or the other.
 
 ---
 
@@ -274,7 +274,7 @@ Model(Curriculum, plural="curricula")
 {"data": {"id": 1, "name": "..."}}
 
 // Error response
-{"error": "Not found", "status": 404}
+{"type": "about:blank", "title": "Not Found", "status": 404, "detail": "Not found", "code": "NOT_FOUND", "error": "Not found"}  // application/problem+json, see errors.md
 ```
 
 ### Custom formatter function
@@ -404,9 +404,9 @@ generate_urls(models=[Product, Order],
 
 | Feature | Enabled by | Disabled by |
 |---------|-----------|-------------|
-| Bulk create | Always on | — |
-| Export | Always on | — |
-| Dashboard | Always on | — |
+| Bulk create | Always on | - |
+| Export | Always on | - |
+| Dashboard | Always on | - |
 | Webhooks | `webhook_urls=["..."]` | Default (empty list) |
 | Rate limiting | `rate_limit=100` | Default (None) |
 | Interactive docs | `docs=True` (default) | `docs=False` |
@@ -416,7 +416,7 @@ generate_urls(models=[Product, Order],
 ## Disable Documentation
 
 ```python
-# FastAPI — disables /docs and /redoc
+# FastAPI: disables /docs and /redoc
 FlashAPI(models=[User, Product], docs=False)
 ```
 
@@ -439,7 +439,7 @@ class Product(BaseModel):
     internal_code: str = Field(default="", json_schema_extra={"flash": {"hidden": True}})
 ```
 
-- `id` field is auto-added (auto-increment integer) — do NOT define it in your Pydantic model
+- `id` field is auto-added (auto-increment integer) - do NOT define it in your Pydantic model
 - Default values make fields optional in POST requests
 - Validation is handled by Pydantic at the model level
 - Field visibility controlled via `json_schema_extra={"flash": {...}}`

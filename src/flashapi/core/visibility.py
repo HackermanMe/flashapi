@@ -25,6 +25,16 @@ def writable_fields(schema: ModelSchema) -> set[str]:
     }
 
 
+def missing_fields(schema: ModelSchema, data: dict) -> list[dict]:
+    """The required fields a new record lacks, as problem details."""
+    writable = writable_fields(schema)
+    return [
+        {"field": f.name, "message": "Field required"}
+        for f in schema.fields
+        if f.name in writable and f.required and data.get(f.name) is None
+    ]
+
+
 def export_fields(schema: ModelSchema) -> set[str]:
     """Fields included in exports."""
     return {

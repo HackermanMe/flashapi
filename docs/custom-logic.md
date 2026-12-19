@@ -30,11 +30,11 @@ Think of FlashAPI like a colleague who writes all the boring CRUD code for you. 
 
 ## Custom routes in Swagger docs
 
-Your custom endpoints appear **in the same Swagger documentation** as FlashAPI's auto-generated CRUD. Just add `@api_doc()` on your view — FlashAPI discovers them automatically. Like `drf-spectacular`, but simpler.
+Your custom endpoints appear **in the same Swagger documentation** as FlashAPI's auto-generated CRUD. Just add `@api_doc()` on your view - FlashAPI discovers them automatically. Like `drf-spectacular`, but simpler.
 
 ### Custom routes (FastAPI)
 
-Use `@flash.get()`, `@flash.post()`, etc. — same as `@app.get()` but appears in Swagger:
+Use `@flash.get()`, `@flash.post()`, etc. - same as `@app.get()` but appears in Swagger:
 
 ```python
 from fastapi import Request
@@ -154,7 +154,7 @@ In Swagger, this renders as `/books/{book_id}/ingest/` with `book_id` as a requi
 
 ### Custom routes (Flask)
 
-Same `@api_doc()` decorator — FlashAPI auto-discovers them from your Flask app:
+Same `@api_doc()` decorator - FlashAPI auto-discovers them from your Flask app:
 
 ```python
 from flask import Flask, request, jsonify
@@ -227,6 +227,74 @@ Available types for `body` and `params`: `str`, `int`, `float`, `bool`, `array`,
 | Touch your existing views/controllers | No |
 
 ---
+
+## Writing from your own code: FlashOperations
+
+A custom route that writes straight to the database skips everything FlashAPI does around a write. Write through `FlashOperations` and you keep it: audit trail, webhooks, real-time events, cache eviction, soft delete, and the tenant or owner scope of the caller.
+
+```python
+flash = FlashAPI(models=[Order, Product], engine=engine)
+ops = flash.operations                    # Flask: the value returned by register_models()
+                                          # Django: from flashapi.django import get_operations
+
+@flash.post("/checkout")
+async def checkout(request: Request):
+    user = auth.authenticate(request)
+    order = ops.create(
+        Order, await request.json(),
+        user=user,                        # the scope of this caller
+        set={"status": "PENDING"},        # what clients may not send
+    )
+    return {"id": order["id"]}
+```
+
+| Method | Returns |
+|--------|---------|
+| `ops.list(Model, user=, page=, size=, filters=, sort=, search=, deleted=)` | `Page(items, total, page, size)` |
+| `ops.find(Model, id, user=)` | the record, or `None` |
+| `ops.create(Model, data, user=, set=)` | the new record |
+| `ops.update(Model, id, data, user=, set=)` | the updated record |
+| `ops.delete(Model, id, user=)` / `ops.restore(Model, id, user=)` | nothing |
+| `ops.history(Model, id, user=)` | the audit entries |
+
+- **Who is the caller.** Pass `user=` on a route: the model's tenant or owner scope applies, and the audit trail names the user. Leave it out in a job: nothing is restricted.
+- **Permissions are yours.** `FlashOperations` does not check `access=`. On a route, decide who may call it.
+- **What `data` may contain.** The same as a request body: read-only and hidden fields are ignored. Put what only your code may write in `set`.
+- **Errors.** A refusal raises `FlashAPIError` with a stable `code` (`NOT_FOUND`, `UNKNOWN_REFERENCE`, `VALIDATION_FAILED`, `ACCESS_DENIED`). Raised out of a FastAPI or Flask route, it becomes a [problem document](errors.md). On Django, add `flashapi.adapters.django.FlashAPIErrorMiddleware` to `MIDDLEWARE`.
+- **Real-time events** are sent to the WebSocket subscribers allowed to see the record, as for a generated route.
+
+## A route of your own with the rules of a model
+
+A custom route knows nothing about your models. Give it `entity` and `operation` and it gets what the generated routes get:
+
+```python
+# FastAPI
+@flash.post("/orders/{id}/ship", entity=Order, operation="ship")
+async def ship(id: int, request: Request):
+    return flash.operations.update(Order, id, {}, user=request.state.flash_user, set={"status": "SHIPPED"})
+
+# Flask                                      # Django
+@app.post("/orders/<int:id>/ship")           @csrf_exempt
+@ops.route(Order, "ship")                    @ops.route(Order, "ship")
+def ship(id):                                def ship(request, id):
+    return ops.update(Order, id, {},             return ops.update(Order, id, {}, user=request.flash_user,
+        user=g.flash_user,                           set={"status": "SHIPPED"})
+        set={"status": "SHIPPED"})
+```
+
+Before your function runs, FlashAPI:
+
+- checks the permission of `operation` in the model's `access=`. It can be an operation the model does not generate (`"ship"`): put it in the `access` dict, `access={"update": "staff", "ship": "admin"}`;
+- finds the tenant or owner scope of the caller, and hands the caller to you as `request.state.flash_user` (FastAPI), `g.flash_user` (Flask) or `request.flash_user` (Django);
+- for `update` and `delete`, checks that the record named by the path variable `id` is in the caller's scope, else answers `404`. Use `id="orderId"` for another name, or `id=""` when the route changes no record in particular: your function must then check the owner itself. An owner-scoped route that has no `{id}` to check stops the application at startup (FastAPI) or answers `500` (Flask and Django).
+
+What it answers:
+
+- A refusal is a [problem document](errors.md), with the right `code` (`AUTHENTICATION_REQUIRED`, `ACCESS_DENIED`, `NOT_FOUND`).
+- The generated routes (create, update, delete, restore and the bulk routes) call these same operations. What you do from your own code is checked, traced and announced exactly as what a client does.
+- A record returned by `FlashOperations` (alone, in a list or in a `Page`) is shown as the generated routes show it, without its hidden and write-only fields. Anything else you return, a dict of your own for instance, is sent as it is.
+
+The rate limit of the application already covers these routes. A route without `entity` is left alone, as before.
 
 ## Adding custom endpoints (Django)
 

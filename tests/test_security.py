@@ -153,7 +153,7 @@ def test_dashboard_metrics_are_for_administrators(api):
 
 
 def test_bulk_requests_are_bounded(api):
-    assert api("post", "/api/pupils/bulk", A, [{"name": "x"}] * 1001).status == 400
+    assert api("post", "/api/pupils/bulk", A, [{"name": "x"}] * 1001).status == 413
 
 
 @pytest.mark.parametrize("framework", ["fastapi", "flask"])

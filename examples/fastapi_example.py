@@ -1,5 +1,5 @@
 """
-FlashAPI + FastAPI — Minimal example.
+FlashAPI + FastAPI - Minimal example.
 
 Run:
     pip install flashapi[fastapi]
@@ -25,7 +25,7 @@ class Product(BaseModel):
     in_stock: bool = True
 
 
-# One line — full CRUD API with docs
+# One line - full CRUD API with docs
 flash = FlashAPI(
     models=[
         User,

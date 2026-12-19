@@ -14,9 +14,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
+
+from flashapi.core.problem import MEDIA_TYPE, problem
+
+PENDING = 0  # response_status of a request that has not answered yet
+TTL_SECONDS = 86400
+_UNSAFE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 
 
 @dataclass
@@ -57,12 +64,34 @@ class IdempotencyStore:
         """Remove records older than max_age_seconds. Returns count deleted."""
         raise NotImplementedError
 
+    def reserve(self, key: str, method: str, path: str, body_hash: str) -> IdempotencyRecord | None:
+        """Claim a key before the request runs. Returns the record already there, if any.
+
+        Not atomic here: a store shared between processes must override it.
+        """
+        existing = self.get(key)
+        if existing is None:
+            self.store(key, method, path, body_hash, PENDING, "", {})
+        return existing
+
+    def release(self, key: str) -> None:
+        """Forget a key whose request failed, so that it can be sent again."""
+        raise NotImplementedError
+
 
 class InMemoryIdempotencyStore(IdempotencyStore):
     """In-memory idempotency store (for development/testing)."""
 
     def __init__(self):
         self._store: dict[str, IdempotencyRecord] = {}
+        self._lock = threading.Lock()
+
+    def reserve(self, key: str, method: str, path: str, body_hash: str) -> IdempotencyRecord | None:
+        with self._lock:
+            return super().reserve(key, method, path, body_hash)
+
+    def release(self, key: str) -> None:
+        self._store.pop(key, None)
 
     def get(self, key: str) -> IdempotencyRecord | None:
         return self._store.get(key)
@@ -107,6 +136,18 @@ class SQLiteIdempotencyStore(IdempotencyStore):
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_table()
+
+    def reserve(self, key: str, method: str, path: str, body_hash: str) -> IdempotencyRecord | None:
+        cursor = self._conn.execute(
+            "INSERT OR IGNORE INTO idempotency_keys VALUES (?, ?, ?, ?, ?, '', '{}', ?)",
+            (key, method, path, body_hash, PENDING, time.time()),
+        )
+        self._conn.commit()
+        return None if cursor.rowcount else self.get(key)
+
+    def release(self, key: str) -> None:
+        self._conn.execute("DELETE FROM idempotency_keys WHERE key = ?", (key,))
+        self._conn.commit()
 
     def _init_table(self):
         self._conn.execute("""
@@ -195,6 +236,76 @@ def check_idempotency_conflict(
     return (
         stored.method != method or stored.path != path or stored.body_hash != body_hash
     )
+
+
+class Idempotency:
+    """Idempotency-Key handling: begin() before the request runs, finish() once it has answered."""
+
+    def __init__(self, store: IdempotencyStore | None = None, auth_backend=None) -> None:
+        self.store = store or get_idempotency_store() or InMemoryIdempotencyStore()
+        self.auth = auth_backend
+
+    @classmethod
+    def from_option(cls, option, auth_backend=None) -> Idempotency | None:
+        """The adapters' `idempotency` argument: False, True or a store."""
+        if not option:
+            return None
+        return cls(option if isinstance(option, IdempotencyStore) else None, auth_backend)
+
+    def applies(self, method: str, headers) -> bool:
+        content_type = (headers.get("content-type") or "").lower()
+        return (
+            method in _UNSAFE_METHODS
+            and bool(headers.get("idempotency-key"))
+            and not content_type.startswith(("multipart/", "application/x-www-form-urlencoded"))
+        )
+
+    def begin(self, request, method: str, path: str, body: bytes) -> tuple[tuple | None, tuple | None]:
+        """Returns (answer, ticket).
+
+        answer is (status, body, headers) to send instead of running the request, else None.
+        ticket goes to finish() once the request has run.
+        """
+        key = self._scoped_key(request, request.headers.get("idempotency-key"))
+        body_hash = compute_body_hash(body)
+        stored = self.store.reserve(key, method, path, body_hash)
+        if stored is not None and time.time() - stored.created_at > TTL_SECONDS:
+            self.store.release(key)
+            stored = self.store.reserve(key, method, path, body_hash)
+        if stored is None:
+            return None, (key, method, path, body_hash)
+        if check_idempotency_conflict(stored, method, path, body_hash):
+            return _problem(request, path, 422, "Idempotency key reused with a different request", "IDEMPOTENCY_CONFLICT"), None
+        if stored.response_status == PENDING:
+            return _problem(request, path, 409, "A request with this Idempotency-Key is still running", "IDEMPOTENCY_IN_PROGRESS"), None
+        headers = {**stored.response_headers, "Idempotency-Replay": "true"}
+        return (stored.response_status, stored.response_body, headers), None
+
+    def finish(self, ticket: tuple, status: int, body: str, content_type: str | None = None) -> None:
+        key, method, path, body_hash = ticket
+        if not 200 <= status < 300:
+            self.store.release(key)
+            return
+        headers = {"Content-Type": content_type} if content_type else {}
+        self.store.store(key, method, path, body_hash, status, body, headers)
+
+    def _scoped_key(self, request, raw_key: str) -> str:
+        """A key only means something for the user and tenant that sent it."""
+        user = self.auth.authenticate(request) if self.auth else None
+        if user is None:
+            sender = [request.headers.get("authorization"), request.headers.get("cookie")]
+        else:
+            sender = [
+                self.auth.get_owner_id(user),
+                self.auth.get_user_identifier(user),
+                self.auth.get_tenant_id(user),
+            ]
+        return compute_body_hash(json.dumps([raw_key, user is None, *map(str, sender)]))
+
+
+def _problem(request, path: str, status: int, message: str, code: str) -> tuple[int, str, dict[str, str]]:
+    body = problem(message, status, code, instance=path.split("?")[0], headers=request.headers)
+    return status, json.dumps(body), {"Content-Type": MEDIA_TYPE}
 
 
 class IdempotencyMiddleware:
@@ -313,63 +424,41 @@ def get_idempotency_store() -> IdempotencyStore | None:
     return _IDEMPOTENCY_STORE
 
 
-# Django middleware class
+def guard_django_view(view, idempotency: Idempotency):
+    """Wrap a Django view so that a repeated write is executed once."""
+    from functools import wraps
+
+    from django.http import HttpResponse
+
+    @wraps(view)  # keeps csrf_exempt
+    def guarded(request, *args, **kwargs):
+        if not idempotency.applies(request.method, request.headers):
+            return view(request, *args, **kwargs)
+        answer, ticket = idempotency.begin(request, request.method, request.get_full_path(), request.body)
+        if answer:
+            status, body, headers = answer
+            response = HttpResponse(body, status=status)
+            for name, value in headers.items():
+                response[name] = value
+            return response
+        status, body, content_type = 500, "", None
+        try:
+            response = view(request, *args, **kwargs)
+            if not response.streaming:
+                status, body = response.status_code, response.content.decode("utf-8", "replace")
+                content_type = response.get("Content-Type")
+            return response
+        finally:
+            idempotency.finish(ticket, status, body, content_type)
+
+    return guarded
+
+
 class DjangoIdempotencyMiddleware:
-    """Django middleware for idempotency support."""
+    """Django middleware: idempotency for every view of the project."""
 
     def __init__(self, get_response):
-        self.get_response = get_response
-        self.middleware = IdempotencyMiddleware(get_idempotency_store())
+        self._handle = guard_django_view(get_response, Idempotency())
 
     def __call__(self, request):
-        from django.http import JsonResponse
-
-        # Extract request data
-        method = request.method
-        path = request.path
-        headers = {k.lower(): v for k, v in request.META.items() if k.startswith("HTTP_")}
-        headers = {k.replace("http_", ""): v for k, v in headers.items()}
-        body = request.body
-
-        # Check idempotency
-        is_replay, result = self.middleware.process_request(method, path, headers, body)
-
-        if result and "status" in result and result["status"] in (400, 422):
-            # Error response (invalid key or conflict)
-            return JsonResponse(result.get("error", result), status=result["status"])
-
-        if is_replay and result:
-            # Replay stored response
-            response = JsonResponse(
-                json.loads(result["body"]), status=result["status"], safe=False
-            )
-            for key, value in result.get("headers", {}).items():
-                response[key] = value
-            response["Idempotency-Replay"] = "true"
-            return response
-
-        # Process request normally
-        response = self.get_response(request)
-
-        # Store response if idempotency key present and success
-        idempotency_key = headers.get("idempotency-key")
-        if (
-            idempotency_key
-            and method in ("POST", "PUT", "DELETE")
-            and 200 <= response.status_code < 300
-        ):
-            response_body = response.content.decode("utf-8")
-            response_headers = {
-                k: v for k, v in response.items() if k.lower() in ("content-type",)
-            }
-            self.middleware.store_response(
-                idempotency_key=idempotency_key,
-                method=method,
-                path=path,
-                body=body,
-                response_status=response.status_code,
-                response_body=response_body,
-                response_headers=response_headers,
-            )
-
-        return response
+        return self._handle(request)

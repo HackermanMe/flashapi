@@ -1,4 +1,4 @@
-"""Rate limiting — in-memory sliding window per IP."""
+"""Rate limiting - in-memory sliding window per IP."""
 
 from __future__ import annotations
 

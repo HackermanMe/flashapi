@@ -2,21 +2,32 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from flashapi.core import importing
 from flashapi.core.access import MAX_BULK_ITEMS, Access, queryable_fields, same_origin
 from flashapi.core.custom_routes import (
     CustomRoute,
     custom_routes_to_openapi_paths,
     discover_flask_views,
 )
+from flashapi.core.effects import record_write
+from flashapi.core.operations import FlashAPIError, FlashOperations
+from flashapi.core.problem import MEDIA_TYPE, problem
 from flashapi.core.relations import find_expandable_fields, resolve_relations
-from flashapi.core.response import create_error_response, create_item_response, create_list_response
+from flashapi.core.response import create_item_response, create_list_response
 from flashapi.core.schema import Model, ModelSchema
-from flashapi.core.visibility import export_fields, filter_response, select_fields, writable_fields
+from flashapi.core.visibility import (
+    export_fields,
+    filter_response,
+    select_fields,
+    writable_fields,
+)
 from flashapi.docs.openapi import generate_openapi_schema, get_swagger_html
 from flashapi.features import apply_filters, apply_search, apply_sorting, paginate
 from flashapi.features.health import get_health_check
+from flashapi.features.idempotency import Idempotency, IdempotencyStore
 from flashapi.inspectors import inspect_model
 from flashapi.storage.auto import AutoStorage
+from flashapi.storage.cached import CachedStorage
 from flashapi.storage.sqlalchemy import SQLAlchemyStorage
 
 if TYPE_CHECKING:
@@ -40,8 +51,9 @@ def register_models(
     rate_window: int = 60,
     auth_backend=None,
     trusted_origins: list[str] | None = None,
-) -> None:
-    """Register models on an existing Flask app."""
+    idempotency: bool | IdempotencyStore = False,
+) -> FlashOperations:
+    """Register models on an existing Flask app. Returns the operations to use them from your own code."""
     from flask import Blueprint
 
     session_factory = None
@@ -77,6 +89,7 @@ def register_models(
     # Metrics
     from flashapi.features.dashboard import MetricsCollector
     metrics = MetricsCollector()
+    operations = FlashOperations(access, audit=audit_log, webhook=webhook, metrics=metrics)
 
     for model_entry in models:
         wrapper = model_entry if isinstance(model_entry, Model) else Model(model_entry)
@@ -90,6 +103,7 @@ def register_models(
         schema.scope = wrapper.scope
         schema.tenant_field = wrapper.tenant_field
         schema.owner_field = wrapper.owner_field
+        schema.current_user_field = wrapper.current_user_field
 
         from flashapi.core.schema import validate_soft_delete
         validate_soft_delete(wrapper.model_class, wrapper.soft_delete)
@@ -102,7 +116,11 @@ def register_models(
             auto_storage.ensure_table(schema, soft_delete=schema.soft_delete)
             storage = auto_storage
 
+        schema.cache_ttl = wrapper.cache_ttl
+        schema.importable, schema.import_max_rows = wrapper.importable, wrapper.import_max_rows
+        storage = CachedStorage(storage, schema.cache_ttl)
         access.register(schema, storage)
+        operations.register(schema, wrapper.model_class)
         storages[schema.plural] = storage
         all_schemas.append(schema)
         expandable: dict = {}
@@ -120,7 +138,7 @@ def register_models(
         _create_flask_routes(
             blueprint, schema, storage, formatter, expandable, schema,
             audit_log=audit_log, webhook=webhook, metrics=metrics,
-            auth_backend=auth_backend, access=access,
+            auth_backend=auth_backend, access=access, operations=operations,
         )
 
     parent_to_children = resolve_relations(all_schemas)
@@ -143,13 +161,19 @@ def register_models(
     if rate_limiter:
         _add_rate_limit_middleware(app, rate_limiter)
 
+    guard = Idempotency.from_option(idempotency, auth_backend)
+    if guard:  # after the rate limiter: a refused request reserves nothing
+        _add_idempotency_hooks(app, guard, base_path)
+
     if docs:
         _add_docs_routes(blueprint, all_schemas, custom_routes or [], flask_app=app)
 
     _add_api_root_route(blueprint, all_schemas, base_path, docs)
     _add_health_routes(app, session_factory)
 
+    _add_error_handlers(app, base_path)
     app.register_blueprint(blueprint)
+    return operations
 
 
 def _add_websocket_route(app, base_path: str, auth_backend=None, origins=None) -> None:
@@ -232,49 +256,112 @@ def _add_api_root_route(blueprint, schemas: list[ModelSchema], base_path: str, d
 
 
 def _add_rate_limit_middleware(app, rate_limiter) -> None:
-    from flask import jsonify, request
+    from flask import g, request
 
     @app.before_request
     def _check_rate_limit():
         client_ip = request.remote_addr or "unknown"
-        allowed, _remaining, reset = rate_limiter.check(client_ip)
+        allowed, remaining, reset = rate_limiter.check(client_ip)
         if not allowed:
-            response = jsonify({"error": "Rate limit exceeded", "status": 429, "retryAfter": reset})
-            response.status_code = 429
+            response = _problem("Rate limit exceeded", 429, "RATE_LIMITED", retryAfter=reset)
             response.headers["X-RateLimit-Limit"] = str(rate_limiter.limit)
             response.headers["X-RateLimit-Remaining"] = "0"
             response.headers["X-RateLimit-Reset"] = str(reset)
             return response
+        g.flash_rate = (remaining, reset)
         return None
 
     @app.after_request
     def _add_rate_limit_headers(response):
-        client_ip = request.remote_addr or "unknown"
-        _allowed, remaining, reset = rate_limiter.check(client_ip)
-        response.headers["X-RateLimit-Limit"] = str(rate_limiter.limit)
-        response.headers["X-RateLimit-Remaining"] = str(remaining)
-        response.headers["X-RateLimit-Reset"] = str(reset)
+        if "flash_rate" in g:  # a refused request already carries its headers
+            remaining, reset = g.flash_rate
+            response.headers["X-RateLimit-Limit"] = str(rate_limiter.limit)
+            response.headers["X-RateLimit-Remaining"] = str(remaining)
+            response.headers["X-RateLimit-Reset"] = str(reset)
         return response
 
 
-def _refused(status: int):
-    from flask import jsonify
+def _add_idempotency_hooks(app, guard: Idempotency, base_path: str) -> None:
+    from flask import Response, g, request
 
-    message = {401: "Authentication required", 403: "Forbidden", 404: "Not found"}[status]
-    return jsonify(create_error_response(message, status)), status
+    @app.before_request
+    def _check_idempotency_key():
+        if not request.path.startswith(base_path + "/") or not guard.applies(request.method, request.headers):
+            return None
+        path = request.full_path.rstrip("?")
+        answer, g.flash_idempotency = guard.begin(request, request.method, path, request.get_data())
+        if answer:
+            status, body, headers = answer
+            return Response(body, status=status, headers=headers)
+        return None
+
+    @app.after_request
+    def _keep_idempotent_response(response):
+        ticket = g.pop("flash_idempotency", None)
+        if ticket:
+            guard.finish(ticket, response.status_code, response.get_data(as_text=True), response.content_type)
+        return response
+
+    @app.teardown_request
+    def _release_idempotency_key(_error):
+        ticket = g.pop("flash_idempotency", None)
+        if ticket:  # the request died before it could answer
+            guard.finish(ticket, 500, "")
+
+
+def _add_error_handlers(app, base_path: str) -> None:
+    """Unknown routes, wrong methods and crashes of the API are problems too. Other routes keep Flask's."""
+    import logging
+
+    from flask import request
+    from werkzeug.exceptions import HTTPException
+
+    def mine() -> bool:
+        return request.path.startswith(base_path + "/")
+
+    @app.errorhandler(HTTPException)
+    def refused(error):
+        if not mine():
+            return error
+        code = {405: "OPERATION_NOT_ALLOWED"}.get(error.code)
+        return _problem(error.description or error.name, error.code, code)
+
+    @app.errorhandler(FlashAPIError)
+    def refused_by_operations(error):
+        return _problem(error.message, error.status, error.code, **error.extra)
+
+    @app.errorhandler(Exception)
+    def crashed(error):
+        if isinstance(error, HTTPException) or not mine():
+            raise error
+        logging.getLogger("flashapi").exception("Unhandled error on %s", request.path, exc_info=error)
+        return _problem("Internal server error", 500, "INTERNAL_ERROR")
+
+
+def _problem(message: str, status: int, code: str | None = None, **extra):
+    import json
+
+    from flask import current_app, request
+
+    body = problem(message, status, code, instance=request.path, headers=request.headers, **extra)
+    return current_app.response_class(json.dumps(body), status=status, mimetype=MEDIA_TYPE)
+
+
+def _refused(status: int):
+    message, code = {
+        401: ("Authentication required", "AUTHENTICATION_REQUIRED"),
+        403: ("Forbidden", "ACCESS_DENIED"),
+        404: ("Not found", "NOT_FOUND"),
+    }[status]
+    return _problem(message, status, code)
 
 
 def _bad_reference():
-    from flask import jsonify
-
-    return jsonify(create_error_response("Unknown reference", 400)), 400
+    return _problem("Unknown reference", 400, "UNKNOWN_REFERENCE")
 
 
 def _too_many():
-    from flask import jsonify
-
-    message = f"At most {MAX_BULK_ITEMS} items per request"
-    return jsonify(create_error_response(message, 400)), 400
+    return _problem(f"At most {MAX_BULK_ITEMS} items per request", 413, "TOO_MANY_ITEMS")
 
 
 def _add_dashboard_routes(blueprint, metrics, webhook, access) -> None:
@@ -335,7 +422,7 @@ def _create_nested_route(blueprint, access, parent_plural, child_plural, foreign
         if status:
             return _refused(status)
         if access.readable(user, role, parent, parent_id) is None:
-            return jsonify(create_error_response("Parent not found", 404)), 404
+            return _problem("Parent not found", 404, "NOT_FOUND")
         user, role, status = access.authorize(request, child, "list")
         if status:
             return _refused(status)
@@ -350,7 +437,7 @@ def _create_nested_route(blueprint, access, parent_plural, child_plural, foreign
             page = max(0, int(request.args.get("page", 0)))
             size = max(1, min(100, int(request.args.get("size", 20))))
         except (ValueError, TypeError):
-            return jsonify(create_error_response("Invalid page or size parameter", 400)), 400
+            return _problem("Invalid page or size parameter", 400, "INVALID_PARAMETER")
 
         fields = queryable_fields(child)
         items = apply_search(items, request.args.get("search"), fields)
@@ -391,8 +478,9 @@ def _create_flask_routes(
     metrics=None,
     auth_backend=None,
     access=None,
+    operations=None,
 ) -> None:
-    from flask import jsonify, request
+    from flask import current_app, jsonify, request
 
     table = schema.plural
     field_names = queryable_fields(schema)
@@ -418,6 +506,12 @@ def _create_flask_routes(
             return ""
         return auth_backend.get_user_identifier(user)
 
+    def _record(action: str, record: dict, user, old: dict | None = None) -> None:
+        record_write(
+            schema, action, record, old=old, by=_get_performer(user),
+            audit=audit_log, webhook=webhook, metrics=metrics,
+        )
+
     def _broadcast(action: str, record: dict) -> None:
         from flashapi.features.websocket import EVENT_MAP, broadcast_event
         event_type = EVENT_MAP.get(action)
@@ -434,7 +528,7 @@ def _create_flask_routes(
 
             deleted_param = request.args.get("deleted", "false").lower() == "true"
             only_deleted = deleted_param and supports_soft_delete
-            items = storage.list_all(_table, only_deleted=only_deleted)
+            items = storage.cached_list_all(_table, only_deleted=only_deleted)
 
             scope_filter = _get_scope(user, role)
             if scope_filter:
@@ -445,7 +539,7 @@ def _create_flask_routes(
                 page = max(0, int(params.get("page", 0)))
                 size = max(1, min(100, int(params.get("size", 20))))
             except (ValueError, TypeError):
-                return jsonify(create_error_response("Invalid page or size parameter", 400)), 400
+                return _problem("Invalid page or size parameter", 400, "INVALID_PARAMETER")
             sort = params.get("sort")
             search = params.get("search")
             expand = params.get("expand")
@@ -479,13 +573,13 @@ def _create_flask_routes(
             if err:
                 return err
 
-            item = storage.get(_table, item_id, lookup_field=_lf)
+            item = storage.cached_get(_table, item_id, lookup_field=_lf)
             if item is None:
-                return jsonify(create_error_response("Not found", 404)), 404
+                return _problem("Not found", 404, "NOT_FOUND")
 
             scope_filter = _get_scope(user, role)
             if scope_filter and not all(item.get(k) == v for k, v in scope_filter.items()):
-                return jsonify(create_error_response("Not found", 404)), 404
+                return _problem("Not found", 404, "NOT_FOUND")
 
             expand = request.args.get("expand")
             if expand:
@@ -509,7 +603,7 @@ def _create_flask_routes(
                 return err
 
             if _audit is None:
-                return jsonify(create_error_response("Audit not enabled", 404)), 404
+                return _problem("Audit not enabled", 404, "FEATURE_DISABLED")
             history = access.history(user, role, schema, item_id, _audit)
             if history is None:
                 return _refused(404)
@@ -519,142 +613,71 @@ def _create_flask_routes(
         @blueprint.route(f"/{table}", methods=["POST"], endpoint=f"{table}_create")
         def create_item(_table=table, _input=input_fields, _schema=model_schema,
                         _audit=audit_log, _webhook=webhook, _metrics=metrics):
-            user, role, err = _check_auth("create")
+            user, _, err = _check_auth("create")
             if err:
                 return err
 
             body = request.get_json(silent=True)
             if not body:
-                return jsonify(create_error_response("Request body is required", 400)), 400
-            data = {k: v for k, v in body.items() if k in _input}
-
-            scope_filter = _get_scope(user, role)
-            if scope_filter:
-                data.update(scope_filter)
-
-            if not access.references_allowed(user, role, _schema, data):
-                return _bad_reference()
-
-            item = storage.create(_table, data)
-            if _metrics:
-                _metrics.record("CREATE", entity_name, str(item.get("id", "")))
-            if _audit and entity_audit:
-                _audit.record("CREATE", entity_name, item.get("id", ""), performed_by=_get_performer(user))
-            if _webhook:
-                _webhook.dispatch("CREATE", entity_name, item.get("id", ""), filter_response(item, _schema))
-            _broadcast("CREATE", item)
-            item = filter_response(item, _schema)
-            return jsonify(create_item_response(item, formatter)), 201
+                return _problem("Request body is required", 400, "MALFORMED_BODY")
+            item = operations.create(_schema.name, body, user=user)
+            return jsonify(create_item_response(filter_response(item, _schema), formatter)), 201
 
     if "update" in schema.permissions:
         @blueprint.route(f"/{table}/<{id_converter}:item_id>", methods=["PUT"], endpoint=f"{table}_update")
         def update_item(item_id, _table=table, _input=input_fields, _schema=model_schema,
                         _lf=lookup_field, _audit=audit_log, _webhook=webhook, _metrics=metrics):
-            user, role, err = _check_auth("update")
+            user, _, err = _check_auth("update")
             if err:
                 return err
 
             body = request.get_json(silent=True)
             if not body:
-                return jsonify(create_error_response("Request body is required", 400)), 400
+                return _problem("Request body is required", 400, "MALFORMED_BODY")
 
-            old_item = storage.get(_table, item_id, lookup_field=_lf)
-            if old_item is None:
-                return jsonify(create_error_response("Not found", 404)), 404
-
-            scope_filter = _get_scope(user, role)
-            if scope_filter and not all(old_item.get(k) == v for k, v in scope_filter.items()):
-                return jsonify(create_error_response("Not found", 404)), 404
-
-            data = {k: v for k, v in body.items() if k in _input}
-            data = access.writable_on_update(user, role, _schema, data)
-            if not access.references_allowed(user, role, _schema, data):
-                return _bad_reference()
-            item = storage.update(_table, item_id, data, lookup_field=_lf) if data else old_item
-            if item is None:
-                return jsonify(create_error_response("Not found", 404)), 404
-            if _metrics:
-                _metrics.record("UPDATE", entity_name, str(item_id))
-            if _audit and entity_audit:
-                _audit.record("UPDATE", entity_name, old_item.get("id", item_id), performed_by=_get_performer(user), old_data=old_item, new_data=item)
-            if _webhook:
-                _webhook.dispatch("UPDATE", entity_name, item_id, filter_response(item, _schema))
-            _broadcast("UPDATE", item)
-            item = filter_response(item, _schema)
-            return jsonify(create_item_response(item, formatter))
+            item = operations.update(_schema.name, item_id, body, user=user)
+            return jsonify(create_item_response(filter_response(item, _schema), formatter))
 
     if "delete" in schema.permissions:
         @blueprint.route(f"/{table}/<{id_converter}:item_id>", methods=["DELETE"], endpoint=f"{table}_delete")
         def delete_item(item_id, _table=table, _lf=lookup_field, _audit=audit_log,
                         _webhook=webhook, _metrics=metrics):
-            user, role, err = _check_auth("delete")
+            user, _, err = _check_auth("delete")
             if err:
                 return err
 
-            existing = storage.get(_table, item_id, lookup_field=_lf)
-            if existing is None:
-                return jsonify(create_error_response("Not found", 404)), 404
-
-            scope_filter = _get_scope(user, role)
-            if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                return jsonify(create_error_response("Not found", 404)), 404
-
-            deleted = storage.delete(_table, item_id, soft=supports_soft_delete, lookup_field=_lf)
-            if not deleted:
-                return jsonify(create_error_response("Not found", 404)), 404
-            if _metrics:
-                _metrics.record("DELETE", entity_name, str(item_id))
-            if _audit and entity_audit:
-                _audit.record("DELETE", entity_name, existing.get("id", item_id), performed_by=_get_performer(user))
-            if _webhook:
-                _webhook.dispatch("DELETE", entity_name, item_id, {})
-            _broadcast("DELETE", existing)
+            operations.delete(schema.name, item_id, user=user)
             return "", 204
 
         if supports_soft_delete:
             @blueprint.route(f"/{table}/<{id_converter}:item_id>/restore", methods=["POST"], endpoint=f"{table}_restore")
             def restore_item(item_id, _table=table, _lf=lookup_field):
-                user, role, err = _check_auth("delete")
+                user, _, err = _check_auth("delete")
                 if err:
                     return err
 
-                record = access.may_restore(user, role, schema, item_id, _lf)
-                if record is None:
-                    return _refused(404)
-                restored = storage.restore(_table, item_id, lookup_field=_lf)
-                if not restored:
-                    return jsonify(create_error_response("Not found", 404)), 404
-                _broadcast("RESTORE", record)
+                operations.restore(schema.name, item_id, user=user)
                 return "", 204
 
     if "create" in schema.permissions:
         @blueprint.route(f"/{table}/bulk", methods=["POST"], endpoint=f"{table}_bulk_create")
         def bulk_create(_table=table, _input=input_fields, _schema=model_schema):
-            user, role, err = _check_auth("create")
+            user, _, err = _check_auth("create")
             if err:
                 return err
 
             body = request.get_json(silent=True)
             if not isinstance(body, list):
-                return jsonify(create_error_response("Request body must be a JSON array", 400)), 400
+                return _problem("Request body must be a JSON array", 400, "LIST_EXPECTED")
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many()
 
-            scope_filter = _get_scope(user, role)
             succeeded = 0
             failed = 0
             results = []
             for item_data in body:
                 try:
-                    data = {k: v for k, v in item_data.items() if k in _input}
-                    if scope_filter:
-                        data.update(scope_filter)
-                    if not access.references_allowed(user, role, _schema, data):
-                        failed += 1
-                        continue
-                    item = storage.create(_table, data)
-                    item = filter_response(item, _schema)
-                    results.append(item)
+                    results.append(filter_response(operations.create(_schema.name, item_data, user=user), _schema))
                     succeeded += 1
                 except Exception:
                     failed += 1
@@ -666,17 +689,16 @@ def _create_flask_routes(
     if "update" in schema.permissions:
         @blueprint.route(f"/{table}/bulk", methods=["PUT"], endpoint=f"{table}_bulk_update")
         def bulk_update(_table=table, _input=input_fields, _schema=model_schema, _lf=lookup_field):
-            user, role, err = _check_auth("update")
+            user, _, err = _check_auth("update")
             if err:
                 return err
 
             body = request.get_json(silent=True)
             if not isinstance(body, list):
-                return jsonify(create_error_response("Request body must be a JSON array", 400)), 400
+                return _problem("Request body must be a JSON array", 400, "LIST_EXPECTED")
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many()
 
-            scope_filter = _get_scope(user, role)
             succeeded = 0
             failed = 0
             results = []
@@ -686,25 +708,9 @@ def _create_flask_routes(
                     if item_id is None:
                         failed += 1
                         continue
-                    existing = storage.get(_table, item_id, lookup_field=_lf)
-                    if existing is None:
-                        failed += 1
-                        continue
-                    if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                        failed += 1
-                        continue
-                    data = {k: v for k, v in item_data.items() if k in _input and k != _lf}
-                    data = access.writable_on_update(user, role, _schema, data)
-                    if not access.references_allowed(user, role, _schema, data):
-                        failed += 1
-                        continue
-                    item = storage.update(_table, item_id, data, lookup_field=_lf) if data else existing
-                    if item:
-                        item = filter_response(item, _schema)
-                        results.append(item)
-                        succeeded += 1
-                    else:
-                        failed += 1
+                    data = {k: v for k, v in item_data.items() if k != _lf}
+                    results.append(filter_response(operations.update(_schema.name, item_id, data, user=user), _schema))
+                    succeeded += 1
                 except Exception:
                     failed += 1
             return jsonify({
@@ -715,39 +721,63 @@ def _create_flask_routes(
     if "delete" in schema.permissions:
         @blueprint.route(f"/{table}/bulk", methods=["DELETE"], endpoint=f"{table}_bulk_delete")
         def bulk_delete(_table=table, _lf=lookup_field, _schema=model_schema):
-            user, role, err = _check_auth("delete")
+            user, _, err = _check_auth("delete")
             if err:
                 return err
 
             body = request.get_json(silent=True)
             if not isinstance(body, list):
-                return jsonify(create_error_response("Request body must be a JSON array", 400)), 400
+                return _problem("Request body must be a JSON array", 400, "LIST_EXPECTED")
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many()
 
-            scope_filter = _get_scope(user, role)
             succeeded = 0
             failed = 0
             for item_id in body:
                 try:
-                    existing = storage.get(_table, item_id, lookup_field=_lf)
-                    if existing is None:
-                        failed += 1
-                        continue
-                    if scope_filter and not all(existing.get(k) == v for k, v in scope_filter.items()):
-                        failed += 1
-                        continue
-                    deleted = storage.delete(_table, item_id, soft=supports_soft_delete, lookup_field=_lf)
-                    if deleted:
-                        succeeded += 1
-                    else:
-                        failed += 1
+                    operations.delete(_schema.name, item_id, user=user)
+                    succeeded += 1
                 except Exception:
                     failed += 1
             return jsonify({
                 "data": [],
                 "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
             }), 200
+
+    if schema.importable and "create" in schema.permissions:
+
+        def import_refused(e: importing.ImportRefused):
+            return _problem(e.message, e.status, e.code)
+
+        @blueprint.route(f"/{table}/import/template", methods=["GET"], endpoint=f"{table}_import_template")
+        def import_template(_table=table):
+            _, _, err = _check_auth("create")
+            if err:
+                return err
+            fmt = request.args.get("format", "csv").lower()
+            try:
+                content, content_type = importing.template(schema, fmt)
+            except importing.ImportRefused as e:
+                return import_refused(e)
+            return current_app.response_class(
+                content, mimetype=content_type,
+                headers={"Content-Disposition": f'attachment; filename="{_table}-template.{fmt}"'},
+            )
+
+        @blueprint.route(f"/{table}/import", methods=["POST"], endpoint=f"{table}_import")
+        def import_file():
+            user, _, err = _check_auth("create")
+            if err:
+                return err
+            upload = request.files.get("file")
+            try:
+                status, body, content_type = importing.handle(
+                    operations, schema, user, None if upload is None else upload.read(),
+                    "" if upload is None else upload.filename or "", request.args,
+                )
+            except importing.ImportRefused as e:
+                return import_refused(e)
+            return current_app.response_class(body, status=status, mimetype=content_type)
 
     if "list" in schema.permissions:
         from flashapi.features.export import CONTENT_TYPES, EXPORTERS
@@ -756,15 +786,13 @@ def _create_flask_routes(
         def export_items(_table=table, _schema=model_schema):
             from flask import Response as FlaskResponse
 
-            user, role, err = _check_auth("list")
+            user, role, err = _check_auth("export")
             if err:
                 return err
 
             fmt = request.args.get("format", "csv").lower()
             if fmt not in EXPORTERS:
-                return jsonify(create_error_response(
-                    f"Unsupported format: {fmt}. Use csv, xlsx, or pdf", 400,
-                )), 400
+                return _problem(f"Unsupported format: {fmt}. Use csv, xlsx, or pdf", 400, "FORMAT_UNAVAILABLE")
             items = storage.list_all(_table)
 
             scope_filter = _get_scope(user, role)
@@ -776,13 +804,13 @@ def _create_flask_routes(
             if requested:
                 fields = [f for f in requested.split(",") if f in all_fields]
                 if not fields:
-                    return jsonify(create_error_response(f"No valid fields. Available: {', '.join(all_fields)}", 400)), 400
+                    return _problem(f"No valid fields. Available: {', '.join(all_fields)}", 400, "INVALID_PARAMETER")
             else:
                 fields = all_fields
             try:
                 content = EXPORTERS[fmt](items, fields)
             except ImportError as e:
-                return jsonify(create_error_response(str(e), 400)), 400
+                return _problem(str(e), 400, "FORMAT_UNAVAILABLE")
             return FlaskResponse(
                 content,
                 mimetype=CONTENT_TYPES[fmt],
@@ -797,21 +825,23 @@ def _add_health_routes(app, session_factory) -> None:
 
     @app.route("/health")
     def liveness():
-        """Liveness probe — is the application running?"""
+        """Liveness probe - is the application running?"""
         return jsonify(health_check.liveness())
 
     @app.route("/ready")
     def readiness():
-        """Readiness probe — is the application ready to serve traffic?"""
+        """Readiness probe - is the application ready to serve traffic?"""
         data, status_code = health_check.readiness()
         return jsonify(data), status_code
 
     # Register database check if using SQLAlchemy
     if session_factory:
+        from sqlalchemy import text
+
         def check_database():
             try:
                 session = session_factory()
-                session.execute("SELECT 1")
+                session.execute(text("SELECT 1"))
                 session.close()
                 return True
             except Exception:
