@@ -1,4 +1,4 @@
-"""Dashboard — HTML UI + JSON metrics endpoint."""
+"""Dashboard - HTML UI + JSON metrics endpoint."""
 
 from __future__ import annotations
 
@@ -102,7 +102,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en" class="h-full">
 <head>
 <meta charset="utf-8">
-<title>FlashAPI — Dashboard</title>
+<title>FlashAPI - Dashboard</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <script src="https://unpkg.com/htmx.org@2.0.4"></script>
 <script src="https://cdn.tailwindcss.com"></script>

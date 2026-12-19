@@ -1,4 +1,4 @@
-"""Audit trail — records CREATE, UPDATE, DELETE with field diffs."""
+"""Audit trail - records CREATE, UPDATE, DELETE with field diffs."""
 
 from __future__ import annotations
 

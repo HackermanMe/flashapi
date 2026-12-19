@@ -25,12 +25,12 @@ class AuthBackend(ABC):
         """Return the user's role as a string.
 
         Built-in roles (ordered by privilege):
-          - "public"        — no authentication required
-          - "authenticated" — any logged-in user
-          - "staff"         — elevated privileges
-          - "admin"         — full access, bypasses scopes
+          - "public"        - no authentication required
+          - "authenticated" - any logged-in user
+          - "staff"         - elevated privileges
+          - "admin"         - full access, bypasses scopes
 
-        Custom roles are supported — they're matched literally against `access` config.
+        Custom roles are supported - they're matched literally against `access` config.
         """
         return "authenticated"
 

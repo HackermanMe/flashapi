@@ -95,7 +95,7 @@ def _too_many(request: Request) -> JSONResponse:
 
 
 class FlashAPI:
-    """FastAPI adapter — generates a full CRUD API from models."""
+    """FastAPI adapter - generates a full CRUD API from models."""
 
     def __init__(
         self,
@@ -393,12 +393,12 @@ class FlashAPI:
 
         @self._app.get("/health", tags=["Health"], include_in_schema=False)
         async def liveness():
-            """Liveness probe — is the application running?"""
+            """Liveness probe - is the application running?"""
             return health_check.liveness()
 
         @self._app.get("/ready", tags=["Health"], include_in_schema=False)
         async def readiness():
-            """Readiness probe — is the application ready to serve traffic?"""
+            """Readiness probe - is the application ready to serve traffic?"""
             data, status_code = health_check.readiness()
             return JSONResponse(content=data, status_code=status_code)
 

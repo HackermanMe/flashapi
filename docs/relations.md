@@ -32,7 +32,7 @@ The matching is based on the field name: `author_id` → looks for a registered 
 
 If the target model is NOT in your models list, the field is treated as a regular integer field (no nested route, no expand).
 
-**For Django models**, FlashAPI uses `ForeignKey` metadata directly — it knows the exact related model.
+**For Django models**, FlashAPI uses `ForeignKey` metadata directly - it knows the exact related model.
 
 ---
 
@@ -97,13 +97,13 @@ Expand lets you include the full related object in the response instead of just 
 ### On a single item
 
 ```bash
-# Without expand — only the ID
+# Without expand: only the ID
 GET /books/1/
 {
   "data": {"id": 1, "title": "Les Miserables", "author_id": 1, "category_id": 3}
 }
 
-# With expand — full author object included
+# With expand: full author object included
 GET /books/1/?expand=author
 {
   "data": {
@@ -195,7 +195,7 @@ GET /articles/?expand=author,category,editor
 | `expand=author` but author ID=999 doesn't exist | The `author` field is not added to the response |
 | `expand=nonexistent` (field doesn't exist) | Silently ignored, no error |
 | Nested route with empty results | Returns `{"data": [], "total": 0, ...}` |
-| Model with `_id` field but target not registered | No nested route, no expand — just a normal integer field |
+| Model with `_id` field but target not registered | No nested route, no expand - just a normal integer field |
 | Model has a field named `expand` | The query parameter `?expand=` takes priority for relation expansion. To filter by the field, use `?expand__eq=value` or rename the field |
 
 ---

@@ -1,4 +1,4 @@
-"""WebSocket real-time events — broadcasts CRUD events to connected clients.
+"""WebSocket real-time events - broadcasts CRUD events to connected clients.
 
 Protocol: raw WebSocket with JSON messages (compatible with the spec's event format).
 Clients subscribe to topics via a SUBSCRIBE message, server pushes events.

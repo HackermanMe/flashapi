@@ -30,11 +30,11 @@ Think of FlashAPI like a colleague who writes all the boring CRUD code for you. 
 
 ## Custom routes in Swagger docs
 
-Your custom endpoints appear **in the same Swagger documentation** as FlashAPI's auto-generated CRUD. Just add `@api_doc()` on your view — FlashAPI discovers them automatically. Like `drf-spectacular`, but simpler.
+Your custom endpoints appear **in the same Swagger documentation** as FlashAPI's auto-generated CRUD. Just add `@api_doc()` on your view - FlashAPI discovers them automatically. Like `drf-spectacular`, but simpler.
 
 ### Custom routes (FastAPI)
 
-Use `@flash.get()`, `@flash.post()`, etc. — same as `@app.get()` but appears in Swagger:
+Use `@flash.get()`, `@flash.post()`, etc. - same as `@app.get()` but appears in Swagger:
 
 ```python
 from fastapi import Request
@@ -154,7 +154,7 @@ In Swagger, this renders as `/books/{book_id}/ingest/` with `book_id` as a requi
 
 ### Custom routes (Flask)
 
-Same `@api_doc()` decorator — FlashAPI auto-discovers them from your Flask app:
+Same `@api_doc()` decorator - FlashAPI auto-discovers them from your Flask app:
 
 ```python
 from flask import Flask, request, jsonify

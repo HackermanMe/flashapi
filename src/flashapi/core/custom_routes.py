@@ -1,6 +1,6 @@
 """Decorator and registry for custom routes appearing in FlashAPI's Swagger docs.
 
-Usage — place @api_doc on your view:
+Usage - place @api_doc on your view:
 
     @api_doc(tag="Orders", summary="Checkout", body={"cart_id": "int"})
     def checkout(request):

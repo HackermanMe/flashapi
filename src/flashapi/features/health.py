@@ -29,7 +29,7 @@ class HealthCheck:
 
     def liveness(self) -> dict[str, Any]:
         """
-        Liveness probe — is the application running?
+        Liveness probe - is the application running?
         Returns 200 if alive, should return 5xx if deadlocked/crashed.
         """
         uptime = int(time.time() - self._start_time)
@@ -37,7 +37,7 @@ class HealthCheck:
 
     def readiness(self) -> tuple[dict[str, Any], int]:
         """
-        Readiness probe — is the application ready to serve traffic?
+        Readiness probe - is the application ready to serve traffic?
         Returns 200 if ready, 503 if not yet ready or dependencies failing.
         """
         if not self._ready:

@@ -22,9 +22,9 @@
 
 ---
 
-FlashAPI generates a full REST API with CRUD, pagination, filtering, sorting, full-text search, relations, soft delete, bulk operations, export, audit trail, webhooks, rate limiting, **idempotency keys**, **cache layer**, **currentUser auto-injection**, and a live dashboard — from your existing models, in one line.
+FlashAPI generates a full REST API with CRUD, pagination, filtering, sorting, full-text search, relations, soft delete, bulk operations, export, audit trail, webhooks, rate limiting, **idempotency keys**, **cache layer**, **currentUser auto-injection**, and a live dashboard - from your existing models, in one line.
 
-Part of the **FlashAPI Ecosystem** — ensuring SDK client compatibility across all backends (Python, Java Spring, Node.js).
+Part of the **FlashAPI Ecosystem** - ensuring SDK client compatibility across all backends (Python, Java Spring, Node.js).
 
 **New in 0.4.0:** Idempotency keys (prevent double-click/retry duplicates), cache layer with graceful fallback, currentUserField auto-injection, and audit enabled by default.
 
@@ -110,7 +110,7 @@ app = FastAPI(title="My App")
 async def health():
     return {"ok": True}
 
-# Mount FlashAPI — all routes under /api by default
+# Mount FlashAPI: all routes under /api by default
 flash = FlashAPI(models=[Product, Order])
 app.mount("/api", flash.app)
 ```
@@ -286,7 +286,7 @@ See [Custom Logic docs](docs/custom-logic.md) for patterns and decision guide.
 - **Standardized.** One SDK client works seamlessly across backends.
 - **Zero intrusion.** Does not modify your models, migrations, or existing code.
 - **Composable.** Use it for 2 models or 20. Mix with custom endpoints freely.
-- **Auth-agnostic.** Plug in any auth stack (OAuth2, JWT, session, OTP, magic links). FlashAPI never handles login/crypto — it only consumes auth decisions.
+- **Auth-agnostic.** Plug in any auth stack (OAuth2, JWT, session, OTP, magic links). FlashAPI never handles login/crypto - it only consumes auth decisions.
 - **Multi-tenant ready.** Built-in tenant/owner data isolation with zero custom code.
 - **Framework-native.** Generates standard routes. No lock-in, no proprietary runtime.
 

@@ -809,11 +809,11 @@ def _create_health_views():
     health_check = get_health_check()
 
     def liveness_view(request):
-        """Liveness probe — is the application running?"""
+        """Liveness probe - is the application running?"""
         return JsonResponse(health_check.liveness())
 
     def readiness_view(request):
-        """Readiness probe — is the application ready to serve traffic?"""
+        """Readiness probe - is the application ready to serve traffic?"""
         data, status_code = health_check.readiness()
         return JsonResponse(data, status=status_code)
 

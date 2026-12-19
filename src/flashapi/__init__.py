@@ -1,4 +1,4 @@
-"""FlashAPI — Define your models. FlashAPI does the rest."""
+"""FlashAPI - Define your models. FlashAPI does the rest."""
 
 from flashapi.core.custom_routes import CustomRoute, RouteBody, RouteParam, api_doc
 from flashapi.core.operations import FlashAPIError, FlashOperations

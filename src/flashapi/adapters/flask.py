@@ -825,12 +825,12 @@ def _add_health_routes(app, session_factory) -> None:
 
     @app.route("/health")
     def liveness():
-        """Liveness probe — is the application running?"""
+        """Liveness probe - is the application running?"""
         return jsonify(health_check.liveness())
 
     @app.route("/ready")
     def readiness():
-        """Readiness probe — is the application ready to serve traffic?"""
+        """Readiness probe - is the application ready to serve traffic?"""
         data, status_code = health_check.readiness()
         return jsonify(data), status_code
 

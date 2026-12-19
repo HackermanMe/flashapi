@@ -33,7 +33,7 @@ my_project/
 
 ### Step-by-step
 
-**`database.py`** — your engine (you probably already have this):
+**`database.py`** - your engine (you probably already have this):
 ```python
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, DeclarativeBase
@@ -47,7 +47,7 @@ class Base(DeclarativeBase):
     pass
 ```
 
-**`models.py`** — your models (no changes needed):
+**`models.py`** - your models (no changes needed):
 ```python
 from sqlalchemy import Column, Integer, String, Float, Boolean, Text, ForeignKey, Numeric
 from sqlalchemy.orm import relationship
@@ -80,7 +80,7 @@ class Client(Base):
     email = Column(String(200), nullable=True)
 ```
 
-**`main.py`** — FlashAPI setup (**the key file**):
+**`main.py`** - FlashAPI setup (**the key file**):
 ```python
 from flashapi.fastapi import FlashAPI
 from database import engine, Base
@@ -119,7 +119,7 @@ uvicorn main:app --reload
 
 ## FastAPI + Pydantic
 
-**For quick prototypes.** No database setup needed — FlashAPI handles everything.
+**For quick prototypes.** No database setup needed - FlashAPI handles everything.
 
 ### Single file (minimal)
 
@@ -172,7 +172,7 @@ my_project/
 
 ### Step-by-step
 
-**`models.py`** — your models (no changes needed):
+**`models.py`** - your models (no changes needed):
 ```python
 from flask_sqlalchemy import SQLAlchemy
 
@@ -220,7 +220,7 @@ class Emprunt(db.Model):
     rendu = db.Column(db.Boolean, default=False)
 ```
 
-**`app.py`** — FlashAPI setup (**the key file**):
+**`app.py`** - FlashAPI setup (**the key file**):
 ```python
 from flask import Flask
 from flashapi.flask import register_models
@@ -282,9 +282,9 @@ python app.py
 
 ### The 3 rules for Flask-SQLAlchemy
 
-1. **`db.init_app(app)` FIRST** — before anything else
-2. **`db.create_all()` SECOND** — tables must exist
-3. **`register_models(..., engine=db.engine)` THIRD** — inside `with app.app_context():`
+1. **`db.init_app(app)` FIRST** - before anything else
+2. **`db.create_all()` SECOND** - tables must exist
+3. **`register_models(..., engine=db.engine)` THIRD** - inside `with app.app_context():`
 
 ### Common mistakes
 
@@ -323,7 +323,7 @@ if __name__ == '__main__':
     app.run(debug=True, port=5000)
 ```
 
-No `engine=` needed — FlashAPI auto-creates `flashapi.db`.
+No `engine=` needed - FlashAPI auto-creates `flashapi.db`.
 
 ---
 
@@ -343,7 +343,7 @@ my_project/
     └── models.py    ← Your Django models (no changes needed)
 ```
 
-### `urls.py` — minimal
+### `urls.py`: minimal
 
 ```python
 from django.contrib import admin
@@ -359,7 +359,7 @@ urlpatterns = [
 ]
 ```
 
-### `urls.py` — all features enabled
+### `urls.py`: all features enabled
 
 ```python
 from django.contrib import admin
@@ -385,7 +385,7 @@ urlpatterns = [
 ```
 
 ```python
-# settings.py — add rate limiting middleware
+# settings.py: add rate limiting middleware
 MIDDLEWARE = [
     "flashapi.adapters.django.FlashAPIRateLimitMiddleware",
     "django.middleware.security.SecurityMiddleware",
@@ -414,7 +414,7 @@ Swagger UI at `http://localhost:8000/api/docs/`.
 
 ## Adding custom routes
 
-### FastAPI — use `@flash.get()` / `@flash.post()`
+### FastAPI: use `@flash.get()` / `@flash.post()`
 
 ```python
 from fastapi import Request
@@ -427,7 +427,7 @@ Base.metadata.create_all(bind=engine)
 flash = FlashAPI(models=[Plat, Commande, Client], engine=engine)
 app = flash.app
 
-# Custom route — appears in /docs alongside CRUD
+# Custom route: appears in /docs alongside CRUD
 @flash.post("/checkout", tag="Business Logic", summary="Passer une commande")
 async def checkout(request: Request):
     body = await request.json()
@@ -435,7 +435,7 @@ async def checkout(request: Request):
     return {"commande_id": 1}
 ```
 
-### Django — use `@api_doc()` decorator
+### Django: use `@api_doc()` decorator
 
 ```python
 # views.py
@@ -471,7 +471,7 @@ urlpatterns = [
 ]
 ```
 
-### Flask — use `@api_doc()` decorator
+### Flask: use `@api_doc()` decorator
 
 ```python
 from flask import Flask, request, jsonify
@@ -488,7 +488,7 @@ def create_app():
         db.create_all()
         register_models(app, models=[Plat, Commande, Client], engine=db.engine)
 
-    # Custom route — auto-discovered in /docs
+    # Custom route - auto-discovered in /docs
     @app.route("/checkout", methods=["POST"])
     @api_doc(tag="Commandes", summary="Passer une commande",
              body={"client_id": "int", "plats": "array"})
@@ -503,7 +503,7 @@ def create_app():
 
 ## All configuration options
 
-### FastAPI — `FlashAPI()`
+### FastAPI: `FlashAPI()`
 
 ```python
 FlashAPI(
@@ -520,7 +520,7 @@ FlashAPI(
 )
 ```
 
-### Flask — `register_models()`
+### Flask: `register_models()`
 
 ```python
 register_models(
@@ -538,7 +538,7 @@ register_models(
 )
 ```
 
-### Django — `generate_urls()`
+### Django: `generate_urls()`
 
 ```python
 generate_urls(
@@ -554,11 +554,11 @@ generate_urls(
 )
 ```
 
-No `engine=` for Django — it always uses the Django ORM.
+No `engine=` for Django - it always uses the Django ORM.
 
 > **Django rate limiting:** Add `"flashapi.adapters.django.FlashAPIRateLimitMiddleware"` to your `MIDDLEWARE` in `settings.py` for rate limiting to take effect.
 
-### Per-entity options — `Model()`
+### Per-entity options: `Model()`
 
 ```python
 from flashapi import Model
