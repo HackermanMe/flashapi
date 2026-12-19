@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from flashapi.core import importing
 from flashapi.core.access import MAX_BULK_ITEMS, Access, queryable_fields, same_origin
 from flashapi.core.custom_routes import (
     CustomRoute,
@@ -116,6 +117,7 @@ def register_models(
             storage = auto_storage
 
         schema.cache_ttl = wrapper.cache_ttl
+        schema.importable, schema.import_max_rows = wrapper.importable, wrapper.import_max_rows
         storage = CachedStorage(storage, schema.cache_ttl)
         access.register(schema, storage)
         operations.register(schema, wrapper.model_class)
@@ -136,7 +138,7 @@ def register_models(
         _create_flask_routes(
             blueprint, schema, storage, formatter, expandable, schema,
             audit_log=audit_log, webhook=webhook, metrics=metrics,
-            auth_backend=auth_backend, access=access,
+            auth_backend=auth_backend, access=access, operations=operations,
         )
 
     parent_to_children = resolve_relations(all_schemas)
@@ -476,8 +478,9 @@ def _create_flask_routes(
     metrics=None,
     auth_backend=None,
     access=None,
+    operations=None,
 ) -> None:
-    from flask import jsonify, request
+    from flask import current_app, jsonify, request
 
     table = schema.plural
     field_names = queryable_fields(schema)
@@ -843,6 +846,41 @@ def _create_flask_routes(
                 "data": [],
                 "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
             }), 200
+
+    if schema.importable and "create" in schema.permissions:
+
+        def import_refused(e: importing.ImportRefused):
+            return _problem(e.message, e.status, e.code)
+
+        @blueprint.route(f"/{table}/import/template", methods=["GET"], endpoint=f"{table}_import_template")
+        def import_template(_table=table):
+            _, _, err = _check_auth("create")
+            if err:
+                return err
+            fmt = request.args.get("format", "csv").lower()
+            try:
+                content, content_type = importing.template(schema, fmt)
+            except importing.ImportRefused as e:
+                return import_refused(e)
+            return current_app.response_class(
+                content, mimetype=content_type,
+                headers={"Content-Disposition": f'attachment; filename="{_table}-template.{fmt}"'},
+            )
+
+        @blueprint.route(f"/{table}/import", methods=["POST"], endpoint=f"{table}_import")
+        def import_file():
+            user, _, err = _check_auth("create")
+            if err:
+                return err
+            upload = request.files.get("file")
+            try:
+                status, body, content_type = importing.handle(
+                    operations, schema, user, None if upload is None else upload.read(),
+                    "" if upload is None else upload.filename or "", request.args,
+                )
+            except importing.ImportRefused as e:
+                return import_refused(e)
+            return current_app.response_class(body, status=status, mimetype=content_type)
 
     if "list" in schema.permissions:
         from flashapi.features.export import CONTENT_TYPES, EXPORTERS

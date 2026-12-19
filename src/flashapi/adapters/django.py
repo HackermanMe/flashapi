@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from flashapi.core import importing
 from flashapi.core.access import MAX_BULK_ITEMS, Access, queryable_fields
 from flashapi.core.custom_routes import (
     CustomRoute,
@@ -105,6 +106,7 @@ def generate_urls(
 
         storage = DjangoORMStorage(wrapper.model_class)
         schema.cache_ttl = wrapper.cache_ttl
+        schema.importable, schema.import_max_rows = wrapper.importable, wrapper.import_max_rows
         storage = CachedStorage(storage, schema.cache_ttl)
         access.register(schema, storage)
         operations.register(schema, wrapper.model_class)
@@ -122,7 +124,7 @@ def generate_urls(
         patterns = _create_django_views(
             schema, storage, formatter,
             audit_log=audit_log, webhook=webhook, metrics=metrics,
-            auth_backend=auth_backend, access=access,
+            auth_backend=auth_backend, access=access, operations=operations,
         )
         if guard:
             for pattern in patterns:
@@ -327,6 +329,7 @@ def _create_django_views(
     metrics=None,
     auth_backend=None,
     access=None,
+    operations=None,
 ):
     import json
 
@@ -725,6 +728,47 @@ def _create_django_views(
             return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
 
         patterns.append(path(f"{table}/bulk/", csrf_exempt(bulk_view), name=f"{table}_bulk"))
+
+    # --- Import ---
+    if schema.importable and "create" in schema.permissions:
+        from django.http import HttpResponse
+
+        def import_refused(request, e: importing.ImportRefused):
+            return _problem(request, e.message, e.status, e.code)
+
+        def import_template_view(request, _table=table):
+            if request.method != "GET":
+                return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
+            _, _, err = _check_auth(request, "create")
+            if err:
+                return err
+            fmt = request.GET.get("format", "csv").lower()
+            try:
+                content, content_type = importing.template(schema, fmt)
+            except importing.ImportRefused as e:
+                return import_refused(request, e)
+            response = HttpResponse(content, content_type=content_type)
+            response["Content-Disposition"] = f'attachment; filename="{_table}-template.{fmt}"'
+            return response
+
+        def import_view(request):
+            if request.method != "POST":
+                return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
+            user, _, err = _check_auth(request, "create")
+            if err:
+                return err
+            upload = request.FILES.get("file")
+            try:
+                status, body, content_type = importing.handle(
+                    operations, schema, user, None if upload is None else upload.read(),
+                    "" if upload is None else upload.name or "", request.GET,
+                )
+            except importing.ImportRefused as e:
+                return import_refused(request, e)
+            return HttpResponse(body, status=status, content_type=content_type)
+
+        patterns.append(path(f"{table}/import/template/", import_template_view, name=f"{table}_import_template"))
+        patterns.append(path(f"{table}/import/", csrf_exempt(import_view), name=f"{table}_import"))
 
     # --- Export ---
     if "list" in schema.permissions:

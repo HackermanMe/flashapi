@@ -36,9 +36,34 @@ class Note(models.Model):
         app_label = "security"
 
 
+class Invoice(models.Model):
+    label = models.CharField(max_length=50)
+
+    class Meta:
+        app_label = "security"
+
+
+class Part(models.Model):
+    name = models.CharField(max_length=10)
+    qty = models.IntegerField(default=0)
+    received = models.DateField(null=True, blank=True)
+    tenant = models.CharField(max_length=50, blank=True)
+
+    class Meta:
+        app_label = "security"
+
+
+DIRECTORY = {"ann@acme": {"INVOICE_READ"}, "bea@acme": {"INVOICE_READ", "INVOICE_WRITE", "INVOICE_EXPORT"}}
+
+
 class Auth(AuthBackend):
     def authenticate(self, request):
         return request.headers.get("x-user")
+
+    def get_permissions(self, user):
+        if user == "broken@acme":
+            raise RuntimeError("the directory is down")
+        return DIRECTORY.get(user) or super().get_permissions(user)
 
     def get_role(self, user):
         return "admin" if user.startswith("root@") else "authenticated"
@@ -49,7 +74,11 @@ class Auth(AuthBackend):
 
 _urls = generate_urls(
     [Model(Note, access={"read": "authenticated", "update": "authenticated", "touch": "admin"},
-           scope="tenant", tenant_field="tenant", soft_delete=True, cache=True)],
+           scope="tenant", tenant_field="tenant", soft_delete=True, cache=True),
+     Model(Invoice, access={"read": "INVOICE_READ", "create": "INVOICE_WRITE", "export": "INVOICE_EXPORT",
+                            "delete": ["INVOICE_DELETE", "admin"]}),
+     Model(Part, scope="tenant", tenant_field="tenant", importable=True,
+           access={"list": "authenticated", "read": "authenticated", "create": "authenticated"})],
     auth_backend=Auth(),
     idempotency=True,
 )
@@ -65,6 +94,7 @@ def touch(request, note_id):
 urlpatterns = [path("api/", include(_urls)), path("touch/<int:note_id>/", touch)]
 get_health_check()._checks.pop("database", None)  # a global registry: keep it out of the other tests
 
+TABLES = (Note, Invoice, Part)
 A = {"x-user": "ann@acme"}
 B = {"x-user": "bob@globex"}
 
@@ -75,13 +105,15 @@ def api(request):
     if blocker:
         blocker.unblock()
     with connection.schema_editor() as editor:
-        editor.create_model(Note)
+        for model in TABLES:
+            editor.create_model(model)
     client = Client()
     created = client.post("/api/notes/", {"text": "t"}, content_type="application/json", headers=A)
     assert created.status_code == 201
     yield client, created.json()["data"]["id"]
     with connection.schema_editor() as editor:
-        editor.delete_model(Note)
+        for model in TABLES:
+            editor.delete_model(model)
     if blocker:
         blocker.restore()
 
@@ -229,3 +261,93 @@ def test_a_view_with_the_rules_of_a_model(api):
     root = {"x-user": "root@acme"}
     done = client.post(f"/touch/{note}/", headers=root)
     assert (done.status_code, done.json()["text"]) == (200, "touched")
+
+
+BEA, BROKEN = {"x-user": "bea@acme"}, {"x-user": "broken@acme"}
+ROOT = {"x-user": "root@acme"}
+
+
+def test_each_operation_has_its_own_permission(api):
+    client, _ = api
+    json = {"content_type": "application/json"}
+    assert client.get("/api/invoices/", headers=A).status_code == 200  # list follows read
+    assert client.get("/api/invoices/", headers={"x-user": "carl@acme"}).status_code == 403  # no INVOICE_READ
+    assert client.post("/api/invoices/", {"label": "x"}, headers=A, **json).status_code == 403
+    assert client.post("/api/invoices/", {"label": "x"}, headers=BEA, **json).status_code == 201
+    assert client.delete("/api/invoices/1/", headers=BEA).status_code == 403
+    assert client.get("/api/invoices/1/", headers=A).status_code == 200
+    assert client.get("/api/invoices/1/").status_code == 401
+
+
+def test_a_list_of_permissions_means_any_of_them(api):
+    client, _ = api
+    client.post("/api/invoices/", {"label": "x"}, headers=BEA, content_type="application/json")
+    assert client.delete("/api/invoices/1/", headers=ROOT).status_code == 204  # admin is in the list
+
+
+def test_export_has_a_permission_of_its_own(api):
+    client, _ = api
+    assert client.get("/api/invoices/export/?format=csv", headers=A).status_code == 403
+    assert client.get("/api/invoices/export/?format=csv", headers=BEA).status_code == 200
+
+
+def test_a_backend_that_fails_denies_access(api):
+    client, _ = api
+    assert client.get("/api/invoices/1/", headers=BROKEN).status_code == 403
+
+
+def upload(text, name="parts.csv"):
+    from django.core.files.uploadedfile import SimpleUploadedFile
+
+    return {"file": SimpleUploadedFile(name, text.encode(), content_type="text/csv")}
+
+
+def parts(client):
+    return sorted(p["name"] for p in client.get("/api/parts/?size=50", headers=A).json()["data"])
+
+
+def test_an_import_creates_records_as_the_caller(api):
+    client, _ = api
+    reply = client.post("/api/parts/import/", upload("name,qty,received\nbolt,3,2026-01-31\nnut,5,\n"), headers=A)
+    assert (reply.status_code, reply.json()) == (200, {"dryRun": False, "total": 2, "imported": 2, "errors": []})
+    assert parts(client) == ["bolt", "nut"]
+    assert get_operations().find(Part, 1, user="ann@acme")["tenant"] == "acme"
+    assert client.get("/api/parts/", headers=B).json()["data"] == []  # another tenant sees nothing
+
+
+def test_an_import_dry_run_writes_nothing(api):
+    client, _ = api
+    reply = client.post("/api/parts/import/?dryRun=true", upload("name\nbolt\n"), headers=A)
+    assert (reply.status_code, reply.json()["imported"]) == (200, 1)
+    assert parts(client) == []
+
+
+def test_an_import_with_a_bad_row_writes_nothing_by_default(api):
+    client, _ = api
+    reply = client.post("/api/parts/import/", upload("name,received\nbolt,2026-02-30\nthis name is too long,\n"), headers=A)
+    codes = [(e["row"], e["column"], e["code"]) for e in reply.json()["errors"]]
+    assert reply.status_code == 422
+    assert codes == [(2, "received", "INVALID_DATE"), (3, "name", "INVALID_VALUE")]
+    assert parts(client) == []
+    kept = client.post("/api/parts/import/?mode=partial", upload("name\nbolt\nthis name is too long\n"), headers=A)
+    assert (kept.status_code, kept.json()["imported"]) == (200, 1) and parts(client) == ["bolt"]
+
+
+def test_an_import_refuses_a_column_the_server_decides(api):
+    client, _ = api
+    reply = client.post("/api/parts/import/", upload("name,tenant\nbolt,globex\n"), headers=A)
+    assert (reply.status_code, reply["Content-Type"], reply.json()["code"]) == (400, "application/problem+json", "UNKNOWN_COLUMN")
+    assert client.post("/api/parts/import/", headers=A).json()["code"] == "FILE_MISSING"
+    assert client.post("/api/parts/import/", upload("name\nx\n")).status_code == 401
+
+
+def test_the_import_template_names_the_columns(api):
+    client, _ = api
+    reply = client.get("/api/parts/import/template/", headers=A)
+    assert reply.content.decode("utf-8-sig").strip() == "name;qty;received"
+    assert client.get("/api/parts/import/template/").status_code == 401
+
+
+def test_an_entity_that_is_not_importable_has_no_import_route(api):
+    client, _ = api
+    assert client.post("/api/notes/import/", upload("text\nx\n"), headers=A).status_code == 404

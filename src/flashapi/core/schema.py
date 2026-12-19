@@ -61,6 +61,8 @@ class ModelSchema:
     owner_field: str | None = None
     current_user_field: str | None = None  # Auto-inject authenticated user on CREATE
     cache_ttl: int = 0  # 0: GET responses are not cached
+    importable: bool = False
+    import_max_rows: int = 10000
 
 
 ALL_OPERATIONS = ["list", "read", "create", "update", "delete"]
@@ -123,6 +125,8 @@ class Model:
         current_user_field: str | None = None,
         cache: bool = False,
         cache_ttl: int = 300,
+        importable: bool = False,
+        import_max_rows: int = 10000,
     ) -> None:
         self.model_class = model_class
         self.plural = plural
@@ -135,6 +139,8 @@ class Model:
         self.owner_field = owner_field
         self.current_user_field = current_user_field
         self.cache_ttl = cache_ttl if cache else 0
+        self.importable = importable
+        self.import_max_rows = import_max_rows
         self.permissions = self._resolve_permissions(readonly, exclude, only)
 
     def _resolve_permissions(

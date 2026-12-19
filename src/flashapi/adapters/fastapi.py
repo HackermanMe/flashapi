@@ -8,6 +8,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, create_model
 
+from flashapi.core import importing
 from flashapi.core.access import MAX_BULK_ITEMS, Access, queryable_fields, same_origin
 from flashapi.core.effects import record_write
 from flashapi.core.operations import FlashAPIError, FlashOperations
@@ -216,6 +217,7 @@ class FlashAPI:
             storage = self._auto_storage
 
         schema.cache_ttl = wrapper.cache_ttl
+        schema.importable, schema.import_max_rows = wrapper.importable, wrapper.import_max_rows
         storage = CachedStorage(storage, schema.cache_ttl)
         self._access.register(schema, storage)
         self._operations.register(schema, wrapper.model_class)
@@ -532,6 +534,8 @@ class FlashAPI:
         if "create" in schema.permissions:
             self._add_create_route(table, input_fields, formatter, storage, schema.name, create_model_cls, model_schema)
             self._add_bulk_create_route(table, input_fields, formatter, storage, schema.name, model_schema)
+            if schema.importable:
+                self._add_import_routes(table, schema.name, model_schema)
 
         if "delete" in schema.permissions and schema.soft_delete:
             self._add_restore_route(table, storage, schema.name, lookup_field, model_schema=schema)
@@ -769,6 +773,41 @@ class FlashAPI:
                 media_type=CONTENT_TYPES[fmt],
                 headers={"Content-Disposition": f'attachment; filename="{table}.{fmt}"'},
             )
+
+    def _add_import_routes(self, table, tag, model_schema) -> None:
+        bp, operations = self._base_path, self._operations
+
+        def refused(request, e: importing.ImportRefused):
+            return _problem(request, e.message, e.status, e.code)
+
+        @self._app.get(f"{bp}/{table}/import/template", tags=[tag], name=f"{table}_import_template")
+        async def template(request: Request, format: str = Query("csv")):
+            _, _, err = self._check_auth(request, "create", model_schema)
+            if err:
+                return err
+            try:
+                content, content_type = importing.template(model_schema, format.lower())
+            except importing.ImportRefused as e:
+                return refused(request, e)
+            return Response(
+                content, media_type=content_type,
+                headers={"Content-Disposition": f'attachment; filename="{table}-template.{format.lower()}"'},
+            )
+
+        @self._app.post(f"{bp}/{table}/import", tags=[tag], name=f"{table}_import")
+        async def run(request: Request):
+            user, _, err = self._check_auth(request, "create", model_schema)
+            if err:
+                return err
+            upload = (await request.form()).get("file")
+            raw = None if upload is None or isinstance(upload, str) else await upload.read()
+            try:
+                status, body, content_type = importing.handle(
+                    operations, model_schema, user, raw, getattr(upload, "filename", "") or "", request.query_params,
+                )
+            except importing.ImportRefused as e:
+                return refused(request, e)
+            return Response(body, status_code=status, media_type=content_type)
 
     def _add_bulk_create_route(self, table, input_fields, formatter, storage, tag, model_schema) -> None:
         bp = self._base_path

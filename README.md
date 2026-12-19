@@ -36,6 +36,7 @@ Part of the **FlashAPI Ecosystem** — ensuring SDK client compatibility across 
 |-----|-------------|
 | **[Integration Guide](docs/integration.md)** | Where to put FlashAPI in your project, new vs existing project |
 | **[Features](docs/features.md)** | CRUD, pagination, soft delete, bulk, export, audit, webhooks, rate limiting, dashboard |
+| **[Import](docs/import.md)** | Fill a table from a CSV or XLSX file: template, dry run, report per row |
 | **[Relations](docs/relations.md)** | Nested routes, expand, how relations are detected |
 | **[Customization](docs/customization.md)** | Base path, Model wrapper, response format, feature toggles |
 | **[Authentication](docs/authentication.md)** | AuthBackend interface, access control, multi-tenancy, scope, full examples |

@@ -92,15 +92,21 @@ class FlashOperations:
     # -- writes ------------------------------------------------------------
 
     def create(self, entity, data: dict, *, user=None, set: dict | None = None) -> dict:
-        schema, role = self._resolve(entity, user)
-        scope = self._access.scope(user, role, schema)
-        if scope is None:
-            raise FlashAPIError("ACCESS_DENIED", "Forbidden")
-        data = {**filter_input(data, schema), **scope, **self._current_user(schema, user), **(set or {})}
-        self._check(user, role, schema, data, creating=True)
+        schema, data = self._prepare(entity, data, user, set)
         item = self._access.storages[schema.plural].create(schema.plural, data)
         self._done("CREATE", schema, item, user)
         return Record(item, schema)
+
+    def check_create(self, entity, data: dict, *, user=None, set: dict | None = None) -> None:
+        """Everything create() checks, without writing: the same refusals, nothing stored."""
+        self._prepare(entity, data, user, set)
+
+    def discard(self, entity, record: dict) -> None:
+        """Take back a record this instance just created: no audit, no webhook, no event."""
+        schema = self._resolve(entity, None)[0]
+        self._access.storages[schema.plural].delete(
+            schema.plural, record[schema.lookup_field], soft=False, lookup_field=schema.lookup_field,
+        )
 
     def update(self, entity, id, data: dict, *, user=None, set: dict | None = None) -> dict:
         schema, role = self._resolve(entity, user)
@@ -235,6 +241,15 @@ class FlashOperations:
         if owner is None:
             return {}
         return {name if any(f.name == name for f in schema.fields) else f"{name}_id": owner}
+
+    def _prepare(self, entity, data: dict, user, set: dict | None):
+        schema, role = self._resolve(entity, user)
+        scope = self._access.scope(user, role, schema)
+        if scope is None:
+            raise FlashAPIError("ACCESS_DENIED", "Forbidden")
+        data = {**filter_input(data, schema), **scope, **self._current_user(schema, user), **(set or {})}
+        self._check(user, role, schema, data, creating=True)
+        return schema, data
 
     def _check(self, user, role, schema, data: dict, *, creating: bool = False) -> None:
         refused = missing_fields(schema, data) if creating else []

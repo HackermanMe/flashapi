@@ -15,6 +15,7 @@
 - [Soft Delete & Restore](#soft-delete--restore)
 - [Bulk Operations](#bulk-operations)
 - [Export](#export)
+- [Import](import.md)
 - [Audit Trail](#audit-trail)
 - [Webhooks](#webhooks)
 - [Rate Limiting](#rate-limiting)
