@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from typing import Any
+from datetime import date, datetime, time
+from math import isfinite
+from typing import Any, NamedTuple
+from uuid import UUID
+
+from flashapi.core.schema import FieldType
 
 RESERVED_PARAMS = {"page", "size", "sort", "search", "deleted", "expand", "format", "fields"}
 
@@ -8,6 +13,75 @@ OPERATORS = frozenset({
     "eq", "neq", "gt", "gte", "lt", "lte",
     "contains", "startswith", "endswith", "isnull", "in",
 })
+
+
+class Filter(NamedTuple):
+    field: str
+    op: str
+    value: str
+
+
+class Untranslatable(Exception):
+    """This value or type cannot go to the database with the same meaning."""
+
+
+def typed(kind: FieldType, text: str) -> Any:
+    """A filter value as the type of its field. Raises Untranslatable."""
+    try:
+        if kind in (FieldType.STRING, FieldType.TEXT):
+            return text
+        if kind == FieldType.INTEGER:
+            number = int(text)
+            if abs(number) >= 2**63:
+                raise Untranslatable
+            return number
+        if kind == FieldType.FLOAT:
+            number = float(text)
+            if not isfinite(number):
+                raise Untranslatable
+            return number
+        if kind == FieldType.BOOLEAN:
+            return text.lower() in ("true", "1", "yes")
+        if kind == FieldType.DATE:
+            return date.fromisoformat(text)
+        if kind == FieldType.DATETIME:
+            return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if kind == FieldType.TIME:
+            return time.fromisoformat(text)
+        if kind == FieldType.UUID:
+            return UUID(text)
+    except ValueError as e:
+        raise Untranslatable from e
+    raise Untranslatable
+
+
+def typed_scope(kind: FieldType, value: Any) -> Any:
+    """A tenant or owner as the type of its field, only when both really have the same type."""
+    if isinstance(value, bool):
+        raise Untranslatable
+    if kind == FieldType.INTEGER and isinstance(value, int):
+        return value
+    if kind in (FieldType.STRING, FieldType.TEXT, FieldType.UUID) and isinstance(value, str):
+        return typed(kind, value)
+    raise Untranslatable
+
+
+def parse_filters(params: dict[str, str], valid_fields: set[str]) -> tuple[list[Filter], list[str]]:
+    """The filters of a request, and the parameters that are neither a filter nor a known option."""
+    filters, unknown = [], []
+    for key, value in params.items():
+        if key in RESERVED_PARAMS:
+            continue
+        name, op = _parse_filter_key(key)
+        if name in valid_fields:
+            filters.append(Filter(name, op, value))
+        else:
+            unknown.append(key)
+    return filters, unknown
+
+
+def keep(item: dict[str, Any], filters: list[Filter]) -> bool:
+    return all(_match_operator(item.get(f.field), f.op, f.value) for f in filters)
 
 
 def _parse_filter_key(key: str) -> tuple[str, str]:
@@ -99,26 +173,5 @@ def apply_filters(
     valid_fields: set[str],
 ) -> list[dict[str, Any]]:
     """Filter items using operators: ?field.operator=value (default operator: eq)."""
-    parsed_filters: list[tuple[str, str, str]] = []
-    for key, value in filters.items():
-        if key in RESERVED_PARAMS:
-            continue
-        field_name, op = _parse_filter_key(key)
-        if field_name in valid_fields:
-            parsed_filters.append((field_name, op, value))
-
-    if not parsed_filters:
-        return items
-
-    result = []
-    for item in items:
-        match = True
-        for field_name, op, value in parsed_filters:
-            item_value = item.get(field_name)
-            if not _match_operator(item_value, op, value):
-                match = False
-                break
-        if match:
-            result.append(item)
-
-    return result
+    parsed, _ = parse_filters(filters, valid_fields)
+    return [item for item in items if keep(item, parsed)] if parsed else items

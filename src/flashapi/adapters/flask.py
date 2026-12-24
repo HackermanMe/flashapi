@@ -3,13 +3,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from flashapi.core import importing
-from flashapi.core.access import MAX_BULK_ITEMS, Access, queryable_fields, same_origin
+from flashapi.core.access import MAX_BULK_ITEMS, Access, same_origin
 from flashapi.core.custom_routes import (
     CustomRoute,
     custom_routes_to_openapi_paths,
     discover_flask_views,
 )
-from flashapi.core.effects import record_write
+from flashapi.core.listing import answer
 from flashapi.core.operations import FlashAPIError, FlashOperations
 from flashapi.core.problem import MEDIA_TYPE, problem
 from flashapi.core.relations import find_expandable_fields, resolve_relations
@@ -19,10 +19,8 @@ from flashapi.core.visibility import (
     export_fields,
     filter_response,
     select_fields,
-    writable_fields,
 )
 from flashapi.docs.openapi import generate_openapi_schema, get_swagger_html
-from flashapi.features import apply_filters, apply_search, apply_sorting, paginate
 from flashapi.features.health import get_health_check
 from flashapi.features.idempotency import Idempotency, IdempotencyStore
 from flashapi.inspectors import inspect_model
@@ -53,6 +51,7 @@ def register_models(
     auth_backend=None,
     trusted_origins: list[str] | None = None,
     idempotency: bool | IdempotencyStore = False,
+    strict_filters: bool = True,
 ) -> FlashOperations:
     """Register models on an existing Flask app. Returns the operations to use them from your own code."""
     from flask import Blueprint
@@ -96,18 +95,8 @@ def register_models(
         wrapper = model_entry if isinstance(model_entry, Model) else Model(model_entry)
 
         schema = inspect_model(wrapper.model_class, plural=wrapper.plural)
-        schema.permissions = wrapper.permissions
-        schema.soft_delete = wrapper.soft_delete
-        schema.audit = wrapper.audit
-        schema.lookup_field = wrapper.lookup_field
-        schema.access = wrapper.access
-        schema.scope = wrapper.scope
-        schema.tenant_field = wrapper.tenant_field
-        schema.owner_field = wrapper.owner_field
-        schema.current_user_field = wrapper.current_user_field
-
-        from flashapi.core.schema import validate_soft_delete
-        validate_soft_delete(wrapper.model_class, wrapper.soft_delete)
+        wrapper.configure(schema)
+        schema.strict_filters = strict_filters
 
         is_sa = hasattr(wrapper.model_class, "__table__") and hasattr(wrapper.model_class, "__tablename__")
 
@@ -117,8 +106,6 @@ def register_models(
             auto_storage.ensure_table(schema, soft_delete=schema.soft_delete)
             storage = auto_storage
 
-        schema.cache_ttl = wrapper.cache_ttl
-        schema.importable, schema.import_max_rows = wrapper.importable, wrapper.import_max_rows
         storage = CachedStorage(storage, schema.cache_ttl)
         access.register(schema, storage)
         operations.register(schema, wrapper.model_class)
@@ -344,10 +331,6 @@ def _refused(status: int):
     return _problem(message, status, code)
 
 
-def _bad_reference():
-    return _problem("Unknown reference", 400, "UNKNOWN_REFERENCE")
-
-
 def _too_many():
     return _problem(f"At most {MAX_BULK_ITEMS} items per request", 413, "TOO_MANY_ITEMS")
 
@@ -405,7 +388,7 @@ def _create_nested_route(blueprint, access, parent_plural, child_plural, foreign
         methods=["GET"],
         endpoint=f"{parent_plural}_{child_plural}_nested",
     )
-    def nested_list(parent_id, _cp=child_plural, _fk=foreign_key):
+    def nested_list(parent_id):
         user, role, status = access.authorize(request, parent, "read")
         if status:
             return _refused(status)
@@ -415,42 +398,17 @@ def _create_nested_route(blueprint, access, parent_plural, child_plural, foreign
         if status:
             return _refused(status)
 
-        scope = access.scope(user, role, child)
-        items = [
-            i for i in access.storages[_cp].list_all(_cp)
-            if i.get(_fk) == parent_id and all(i.get(k) == v for k, v in scope.items())
-        ]
-
         try:
             page = max(0, int(request.args.get("page", 0)))
             size = max(1, min(100, int(request.args.get("size", 20))))
         except (ValueError, TypeError):
             return _problem("Invalid page or size parameter", 400, "INVALID_PARAMETER")
 
-        fields = queryable_fields(child)
-        items = apply_search(items, request.args.get("search"), fields)
-        items = apply_sorting(items, request.args.get("sort"), fields)
-
-        page_items, total = paginate(items, page, size)
+        page_items, total = answer(
+            access, child, user, role, request.args.to_dict(), page=page, size=size, parent=(foreign_key, parent_id),
+        )
         page_items = [filter_response(item, child) for item in page_items]
         return jsonify(create_list_response(page_items, total, page, size, formatter))
-
-
-def _expand_items(request, items, expand_param, expandable, access):
-    expand_fields = [f.strip() for f in expand_param.split(",")]
-    expanded_items = []
-
-    for item in items:
-        item_copy = dict(item)
-        for field_name in expand_fields:
-            fk_value = item_copy.get(f"{field_name}_id")
-            if field_name in expandable and fk_value is not None:
-                related = access.related(request, expandable[field_name], fk_value)
-                if related:
-                    item_copy[field_name] = related
-        expanded_items.append(item_copy)
-
-    return expanded_items
 
 
 def _create_flask_routes(
@@ -471,8 +429,6 @@ def _create_flask_routes(
     from flask import current_app, jsonify, request
 
     table = schema.plural
-    field_names = queryable_fields(schema)
-    input_fields = writable_fields(model_schema)
     lookup_field = schema.lookup_field
     supports_soft_delete = schema.soft_delete
     entity_audit = schema.audit
@@ -489,58 +445,31 @@ def _create_flask_routes(
         """The values a record must have for this user ({} for no restriction)."""
         return access.scope(user, role, schema)
 
-    def _get_performer(user):
-        if auth_backend is None or user is None:
-            return ""
-        return auth_backend.get_user_identifier(user)
-
-    def _record(action: str, record: dict, user, old: dict | None = None) -> None:
-        record_write(
-            schema, action, record, old=old, by=_get_performer(user),
-            audit=audit_log, webhook=webhook, metrics=metrics,
-        )
-
-    def _broadcast(action: str, record: dict) -> None:
-        from flashapi.features.websocket import EVENT_MAP, broadcast_event
-        event_type = EVENT_MAP.get(action)
-        if event_type:
-            broadcast_event(entity_name, event_type, **access.event(schema, action, record))
-
     if "list" in schema.permissions:
         @blueprint.route(f"/{table}", methods=["GET"], endpoint=f"{table}_list")
-        def list_items(_table=table, _fields=field_names, _exp=expandable, _schema=model_schema,
+        def list_items(_exp=expandable, _schema=model_schema,
                        _metrics=metrics):
             user, role, err = _check_auth("list")
             if err:
                 return err
 
             deleted_param = request.args.get("deleted", "false").lower() == "true"
-            only_deleted = deleted_param and supports_soft_delete
-            items = storage.cached_list_all(_table, only_deleted=only_deleted)
-
-            scope_filter = _get_scope(user, role)
-            if scope_filter:
-                items = [i for i in items if all(i.get(k) == v for k, v in scope_filter.items())]
-
-            params = dict(request.args)
+            params = request.args.to_dict()
             try:
                 page = max(0, int(params.get("page", 0)))
                 size = max(1, min(100, int(params.get("size", 20))))
             except (ValueError, TypeError):
                 return _problem("Invalid page or size parameter", 400, "INVALID_PARAMETER")
-            sort = params.get("sort")
-            search = params.get("search")
             expand = params.get("expand")
 
-            items = apply_filters(items, params, _fields)
-            if search and _metrics:
+            page_items, total = answer(
+                access, schema, user, role, params, page=page, size=size, deleted=deleted_param, cached=True,
+            )
+            if params.get("search") and _metrics:
                 _metrics.record("SEARCH", entity_name)
-            items = apply_search(items, search, _fields)
-            items = apply_sorting(items, sort, _fields)
-            page_items, total = paginate(items, page, size)
 
             if expand:
-                page_items = _expand_items(request, page_items, expand, _exp, access)
+                page_items = access.expand(request, page_items, expand, _exp)
 
             if _metrics:
                 _metrics.record("READ", entity_name)
@@ -571,7 +500,7 @@ def _create_flask_routes(
 
             expand = request.args.get("expand")
             if expand:
-                item = _expand_items(request, [item], expand, _exp, access)[0]
+                item = access.expand(request, [item], expand, _exp)[0]
 
             item = filter_response(item, _schema)
 
@@ -599,7 +528,7 @@ def _create_flask_routes(
 
     if "create" in schema.permissions:
         @blueprint.route(f"/{table}", methods=["POST"], endpoint=f"{table}_create")
-        def create_item(_table=table, _input=input_fields, _schema=model_schema,
+        def create_item(_table=table, _schema=model_schema,
                         _audit=audit_log, _webhook=webhook, _metrics=metrics):
             user, _, err = _check_auth("create")
             if err:
@@ -613,7 +542,7 @@ def _create_flask_routes(
 
     if "update" in schema.permissions:
         @blueprint.route(f"/{table}/<{id_converter}:item_id>", methods=["PUT"], endpoint=f"{table}_update")
-        def update_item(item_id, _table=table, _input=input_fields, _schema=model_schema,
+        def update_item(item_id, _table=table, _schema=model_schema,
                         _lf=lookup_field, _audit=audit_log, _webhook=webhook, _metrics=metrics):
             user, _, err = _check_auth("update")
             if err:
@@ -649,7 +578,7 @@ def _create_flask_routes(
 
     if "create" in schema.permissions:
         @blueprint.route(f"/{table}/bulk", methods=["POST"], endpoint=f"{table}_bulk_create")
-        def bulk_create(_table=table, _input=input_fields, _schema=model_schema):
+        def bulk_create(_table=table, _schema=model_schema):
             user, _, err = _check_auth("create")
             if err:
                 return err
@@ -676,7 +605,7 @@ def _create_flask_routes(
 
     if "update" in schema.permissions:
         @blueprint.route(f"/{table}/bulk", methods=["PUT"], endpoint=f"{table}_bulk_update")
-        def bulk_update(_table=table, _input=input_fields, _schema=model_schema, _lf=lookup_field):
+        def bulk_update(_table=table, _schema=model_schema, _lf=lookup_field):
             user, _, err = _check_auth("update")
             if err:
                 return err
@@ -781,15 +710,7 @@ def _create_flask_routes(
             fmt = request.args.get("format", "csv").lower()
             if fmt not in EXPORTERS:
                 return _problem(f"Unsupported format: {fmt}. Use csv, xlsx, or pdf", 400, "FORMAT_UNAVAILABLE")
-            items = storage.list_all(_table)
-
-            scope_filter = _get_scope(user, role)
-            if scope_filter:
-                items = [i for i in items if all(i.get(k) == v for k, v in scope_filter.items())]
-
-            params = request.args.to_dict()
-            items = apply_search(apply_filters(items, params, field_names), params.get("search"), field_names)
-            items = apply_sorting(items, params.get("sort"), field_names)
+            items, _ = answer(access, schema, user, role, request.args.to_dict())
 
             all_fields = sorted(export_fields(_schema))
             requested = request.args.get("fields", "")

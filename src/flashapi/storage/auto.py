@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import json
 import sqlite3
-from datetime import datetime, timezone
+import threading
+from datetime import date, datetime, time, timezone
+from decimal import Decimal
+from functools import wraps
 from typing import Any
+from uuid import UUID
 
+from flashapi.core.listing import beyond_reach
 from flashapi.core.schema import FieldType, ModelSchema
+from flashapi.features.filtering import Untranslatable, typed, typed_scope
 from flashapi.storage.base import Storage
 
 FIELD_TYPE_TO_SQL = {
@@ -31,6 +38,34 @@ def _validate_identifier(name: str) -> str:
     return f'"{name}"'
 
 
+# stored as text, compared as text
+_AS_TEXT = {FieldType.STRING, FieldType.TEXT, FieldType.UUID, FieldType.DATE, FieldType.DATETIME, FieldType.TIME}
+_COMPARE = {"eq": "=", "neq": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
+
+
+def _one_at_a_time(method):
+    """The threads of the server share one connection: a write and its commit must not mix with another."""
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
+def _to_sql(value: Any) -> Any:
+    if isinstance(value, (dict, list)):
+        return json.dumps(value)
+    if isinstance(value, (date, datetime, time)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return float(value)
+    return str(value) if isinstance(value, UUID) else value
+
+
+def _like(text: str) -> str:
+    return text.lower().replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
 class AutoStorage(Storage):
     """SQLite-backed automatic storage with soft-delete support."""
 
@@ -39,11 +74,17 @@ class AutoStorage(Storage):
         self._conn = sqlite3.connect(database, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        # the lower() of SQLite only knows ASCII letters
+        self._conn.create_function("flash_lower", 1, lambda v: v.lower() if isinstance(v, str) else v, deterministic=True)
+        self.lock = threading.RLock()
+        self._types: dict[str, dict[str, FieldType]] = {}  # table -> field -> type
         self._soft_delete_tables: set[str] = set()
         self._auto_fields: dict[str, list[tuple[str, str]]] = {}  # table -> [(field_name, auto_type)]
 
+    @_one_at_a_time
     def ensure_table(self, schema: ModelSchema, *, soft_delete: bool = True) -> None:
         table = _validate_identifier(schema.plural)
+        self._types[schema.plural] = {f.name: f.type for f in schema.fields}
         columns = []
         for field in schema.fields:
             col_name = _validate_identifier(field.name)
@@ -76,6 +117,7 @@ class AutoStorage(Storage):
             return datetime.now(timezone.utc).date().isoformat()
         return None
 
+    @_one_at_a_time
     def create(self, table: str, data: dict[str, Any]) -> dict[str, Any]:
         data = dict(data)
         for field_name, auto_type in self._auto_fields.get(table, []):
@@ -86,7 +128,7 @@ class AutoStorage(Storage):
         columns = [_validate_identifier(k) for k in data]
         placeholders = ", ".join(["?"] * len(columns))
         col_names = ", ".join(columns)
-        values = list(data.values())
+        values = [_to_sql(v) for v in data.values()]
 
         cursor = self._conn.execute(
             f"INSERT INTO {safe_table} ({col_names}) VALUES ({placeholders})", values,
@@ -94,8 +136,9 @@ class AutoStorage(Storage):
         self._conn.commit()
 
         item_id = cursor.lastrowid
-        return self._get_raw(table, item_id)
+        return self._strip_internal(self._get_raw(table, item_id), table)
 
+    @_one_at_a_time
     def get(self, table: str, item_id: int | str, *, lookup_field: str = "id") -> dict[str, Any] | None:
         row = self._get_raw(table, item_id, lookup_field=lookup_field)
         if row is None:
@@ -104,15 +147,19 @@ class AutoStorage(Storage):
             return None
         return self._strip_internal(row, table)
 
+    @_one_at_a_time
     def _get_raw(self, table: str, item_id: int | str, *, lookup_field: str = "id") -> dict[str, Any] | None:
         safe_table = _validate_identifier(table)
         safe_field = _validate_identifier(lookup_field)
-        cursor = self._conn.execute(f"SELECT * FROM {safe_table} WHERE {safe_field} = ?", (item_id,))
-        row = cursor.fetchone()
+        try:
+            row = self._conn.execute(f"SELECT * FROM {safe_table} WHERE {safe_field} = ?", (item_id,)).fetchone()
+        except OverflowError:
+            return None  # no id is that large
         if row is None:
             return None
         return dict(row)
 
+    @_one_at_a_time
     def list_all(self, table: str, *, include_deleted: bool = False, only_deleted: bool = False) -> list[dict[str, Any]]:
         safe_table = _validate_identifier(table)
         if table in self._soft_delete_tables:
@@ -130,6 +177,70 @@ class AutoStorage(Storage):
             cursor = self._conn.execute(f"SELECT * FROM {safe_table}")
         return [self._strip_internal(dict(row), table) for row in cursor.fetchall()]
 
+    @_one_at_a_time
+    def get_any(self, table: str, item_id: int | str, *, lookup_field: str = "id") -> dict[str, Any] | None:
+        row = self._get_raw(table, item_id, lookup_field=lookup_field)
+        return None if row is None else self._strip_internal(row, table)
+
+    def _kind(self, table: str, name: str) -> FieldType:
+        kind = self._types.get(table, {}).get(name)
+        if kind in _AS_TEXT:
+            return FieldType.STRING
+        if kind in (FieldType.INTEGER, FieldType.FLOAT, FieldType.BOOLEAN):
+            return kind
+        raise Untranslatable
+
+    def _condition(self, table: str, f) -> tuple[str, list]:
+        kind, column = self._kind(table, f.field), _validate_identifier(f.field)
+        if f.op == "isnull":
+            return f"{column} IS {'' if f.value.lower() in ('true', '1', 'yes') else 'NOT '}NULL", []
+        if f.op in ("contains", "startswith", "endswith"):
+            if kind != FieldType.STRING:
+                raise Untranslatable
+            before, after = "%" * (f.op != "startswith"), "%" * (f.op != "endswith")
+            return f"flash_lower({column}) LIKE ? ESCAPE '!'", [before + _like(f.value) + after]
+        if f.op == "in":
+            values = [typed(kind, part.strip()) for part in f.value.split(",")]
+            if len(values) > 500:
+                raise Untranslatable  # SQLite limits the number of values of a statement
+            return f"{column} IN ({', '.join('?' * len(values))})", values
+        return f"{column} {_COMPARE[f.op]} ?", [typed(kind, f.value)]
+
+    @_one_at_a_time
+    def query(self, table: str, query) -> tuple[list[dict[str, Any]], int] | None:
+        where, values = [], []
+        try:
+            for f in query.filters:
+                condition, bound = self._condition(table, f)
+                where.append(condition)
+                values += bound
+            for name, value in query.scope.items():
+                where.append(f"{_validate_identifier(name)} = ?")
+                values.append(typed_scope(self._kind(table, name), value))
+            if query.search:
+                found = [f"flash_lower({_validate_identifier(name)}) LIKE ? ESCAPE '!'" for name in query.search_fields]
+                where.append(f"({' OR '.join(found)})" if found else "0")
+                values += [f"%{_like(query.search)}%"] * len(found)
+            order = "rowid"
+            if query.sort:
+                name, descending = query.sort
+                self._kind(table, name)
+                column = _validate_identifier(name)
+                order = f"{column} IS NULL, {column} {'DESC' if descending else 'ASC'}, rowid"
+        except Untranslatable:
+            return None
+        if table in self._soft_delete_tables:
+            where.append(f"deleted_at IS {'NOT ' if query.only_deleted else ''}NULL")
+
+        source = f"FROM {_validate_identifier(table)}" + (f" WHERE {' AND '.join(where)}" if where else "")
+        total = self._conn.execute(f"SELECT COUNT(*) {source}", values).fetchone()[0]
+        if beyond_reach(query):
+            return [], total
+        page = "" if query.limit is None else f" LIMIT {int(query.limit)} OFFSET {int(query.offset)}"
+        rows = self._conn.execute(f"SELECT * {source} ORDER BY {order}{page}", values).fetchall()
+        return [self._strip_internal(dict(row), table) for row in rows], total
+
+    @_one_at_a_time
     def update(self, table: str, item_id: int | str, data: dict[str, Any], *, lookup_field: str = "id") -> dict[str, Any] | None:
         if not self.get(table, item_id, lookup_field=lookup_field):
             return None
@@ -137,12 +248,13 @@ class AutoStorage(Storage):
         safe_table = _validate_identifier(table)
         safe_field = _validate_identifier(lookup_field)
         set_clause = ", ".join([f"{_validate_identifier(k)} = ?" for k in data])
-        values = [*list(data.values()), item_id]
+        values = [*(_to_sql(v) for v in data.values()), item_id]
 
         self._conn.execute(f"UPDATE {safe_table} SET {set_clause} WHERE {safe_field} = ?", values)
         self._conn.commit()
         return self.get(table, item_id, lookup_field=lookup_field)
 
+    @_one_at_a_time
     def delete(self, table: str, item_id: int | str, *, soft: bool = True, lookup_field: str = "id") -> bool:
         raw = self._get_raw(table, item_id, lookup_field=lookup_field)
         if raw is None:
@@ -162,6 +274,7 @@ class AutoStorage(Storage):
         self._conn.commit()
         return True
 
+    @_one_at_a_time
     def restore(self, table: str, item_id: int | str, *, lookup_field: str = "id") -> bool:
         if table not in self._soft_delete_tables:
             return False
@@ -183,6 +296,14 @@ class AutoStorage(Storage):
     def _strip_internal(self, row: dict, table: str) -> dict:
         if table in self._soft_delete_tables:
             row.pop("deleted_at", None)
+        for name, kind in self._types.get(table, {}).items():
+            if kind == FieldType.BOOLEAN and row.get(name) is not None:
+                row[name] = bool(row[name])  # SQLite keeps 0 and 1
+            elif kind == FieldType.JSON and isinstance(row.get(name), str):
+                try:
+                    row[name] = json.loads(row[name])
+                except ValueError:
+                    pass  # plain text, written before this field held JSON
         return row
 
     def close(self) -> None:

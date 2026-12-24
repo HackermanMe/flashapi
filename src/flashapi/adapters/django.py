@@ -3,13 +3,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from flashapi.core import importing
-from flashapi.core.access import MAX_BULK_ITEMS, Access, queryable_fields
+from flashapi.core.access import MAX_BULK_ITEMS, Access
 from flashapi.core.custom_routes import (
     CustomRoute,
     custom_routes_to_openapi_paths,
     discover_django_views,
 )
-from flashapi.core.effects import record_write
+from flashapi.core.listing import answer
 from flashapi.core.operations import FlashAPIError, FlashOperations
 from flashapi.core.problem import MEDIA_TYPE, problem
 from flashapi.core.response import create_item_response, create_list_response
@@ -18,10 +18,8 @@ from flashapi.core.visibility import (
     export_fields,
     filter_response,
     select_fields,
-    writable_fields,
 )
 from flashapi.docs.openapi import generate_openapi_schema, get_swagger_html
-from flashapi.features import apply_filters, apply_search, apply_sorting, paginate
 from flashapi.features.health import get_health_check
 from flashapi.features.idempotency import Idempotency, IdempotencyStore, guard_django_view
 from flashapi.inspectors import inspect_model
@@ -49,6 +47,7 @@ def generate_urls(
     auth_backend=None,
     trusted_origins: list[str] | None = None,
     idempotency: bool | IdempotencyStore = False,
+    strict_filters: bool = True,
 ):
     """Generate Django URL patterns for the given models (spec v1 compliant)."""
     urlpatterns = []
@@ -91,22 +90,10 @@ def generate_urls(
         wrapper = model_entry if isinstance(model_entry, Model) else Model(model_entry)
 
         schema = inspect_model(wrapper.model_class, plural=wrapper.plural)
-        schema.permissions = wrapper.permissions
-        schema.soft_delete = wrapper.soft_delete
-        schema.audit = wrapper.audit
-        schema.lookup_field = wrapper.lookup_field
-        schema.access = wrapper.access
-        schema.scope = wrapper.scope
-        schema.tenant_field = wrapper.tenant_field
-        schema.owner_field = wrapper.owner_field
-        schema.current_user_field = wrapper.current_user_field
-
-        from flashapi.core.schema import validate_soft_delete
-        validate_soft_delete(wrapper.model_class, wrapper.soft_delete)
+        wrapper.configure(schema)
+        schema.strict_filters = strict_filters
 
         storage = DjangoORMStorage(wrapper.model_class)
-        schema.cache_ttl = wrapper.cache_ttl
-        schema.importable, schema.import_max_rows = wrapper.importable, wrapper.import_max_rows
         storage = CachedStorage(storage, schema.cache_ttl)
         access.register(schema, storage)
         operations.register(schema, wrapper.model_class)
@@ -272,10 +259,6 @@ def _refused(request, status: int):
     return _problem(request, message, status, code)
 
 
-def _bad_reference(request):
-    return _problem(request, "Unknown reference", 400, "UNKNOWN_REFERENCE")
-
-
 def _too_many(request):
     return _problem(request, f"At most {MAX_BULK_ITEMS} items per request", 413, "TOO_MANY_ITEMS")
 
@@ -351,10 +334,7 @@ def _create_django_views(
     from django.urls import path
     from django.views.decorators.csrf import csrf_exempt
 
-    
     table = schema.plural
-    field_names = queryable_fields(schema)
-    input_fields = writable_fields(schema)
     lookup_field = schema.lookup_field
     entity_name = schema.name
     entity_audit = schema.audit
@@ -370,29 +350,12 @@ def _create_django_views(
         """The values a record must have for this user ({} for no restriction)."""
         return access.scope(user, role, schema)
 
-    def _get_performer(user):
-        if auth_backend is None or user is None:
-            return ""
-        return auth_backend.get_user_identifier(user)
-
-    def _record(action: str, record: dict, user, old: dict | None = None) -> None:
-        record_write(
-            schema, action, record, old=old, by=_get_performer(user),
-            audit=audit_log, webhook=webhook, metrics=metrics,
-        )
-
-    def _broadcast(action: str, record: dict) -> None:
-        from flashapi.features.websocket import EVENT_MAP, broadcast_event
-        event_type = EVENT_MAP.get(action)
-        if event_type:
-            broadcast_event(entity_name, event_type, **access.event(schema, action, record))
-
     # --- List + Create ---
     if "list" in schema.permissions or "create" in schema.permissions:
 
         @_problems
-        def collection_view(request, _table=table, _fields=field_names, _schema=schema,
-                            _input=input_fields, _lookup=lookup_field):
+        def collection_view(request, _table=table, _schema=schema,
+                            _lookup=lookup_field):
             if request.method == "GET" and "list" in _schema.permissions:
                 user, role, err = _check_auth(request, "list")
                 if err:
@@ -405,24 +368,14 @@ def _create_django_views(
                     size = max(1, min(100, int(params.get("size", 20))))
                 except (ValueError, TypeError):
                     return _problem(request, "Invalid page or size parameter", 400, "INVALID_PARAMETER")
-                sort = params.get("sort")
-                search = params.get("search")
                 deleted_param = params.get("deleted", "false").lower() == "true"
                 fields_param = params.get("fields")  # Field selection: ?fields=id,name,price
 
-                only_deleted = deleted_param and supports_soft_delete
-                items = storage.cached_list_all(_table, only_deleted=only_deleted)
-
-                scope_filter = _get_scope(user, role)
-                if scope_filter:
-                    items = [i for i in items if all(i.get(k) == v for k, v in scope_filter.items())]
-
-                items = apply_filters(items, params, _fields)
-                if search and metrics:
+                page_items, total = answer(
+                    access, _schema, user, role, params, page=page, size=size, deleted=deleted_param, cached=True,
+                )
+                if params.get("search") and metrics:
                     metrics.record("SEARCH", entity_name)
-                items = apply_search(items, search, _fields)
-                items = apply_sorting(items, sort, _fields)
-                page_items, total = paginate(items, page, size)
                 page_items = [filter_response(item, _schema) for item in page_items]
 
                 # Apply field selection if ?fields parameter provided
@@ -455,7 +408,7 @@ def _create_django_views(
     # --- Bulk create ---
     if "create" in schema.permissions:
 
-        def bulk_create_view(request, _table=table, _input=input_fields, _schema=schema):
+        def bulk_create_view(request, _table=table, _schema=schema):
             if request.method != "POST":
                 return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
 
@@ -486,7 +439,7 @@ def _create_django_views(
                 "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
             }, status=201)
 
-        def bulk_view(request, _table=table, _input=input_fields, _schema=schema, _lf=lookup_field):
+        def bulk_view(request, _table=table, _schema=schema, _lf=lookup_field):
             if request.method == "POST":
                 return bulk_create_view(request)
             if request.method == "PUT":
@@ -554,7 +507,7 @@ def _create_django_views(
         patterns.append(path(f"{table}/bulk/", csrf_exempt(bulk_view), name=f"{table}_bulk"))
 
     elif "update" in schema.permissions or "delete" in schema.permissions:
-        def bulk_view(request, _table=table, _input=input_fields, _schema=schema, _lf=lookup_field):
+        def bulk_view(request, _table=table, _schema=schema, _lf=lookup_field):
             if request.method == "PUT" and "update" in schema.permissions:
                 user, _, err = _check_auth(request, "update")
                 if err:
@@ -664,6 +617,7 @@ def _create_django_views(
     if "list" in schema.permissions:
         from flashapi.features.export import CONTENT_TYPES, EXPORTERS
 
+        @_problems
         def export_view(request, _table=table, _schema=schema):
             if request.method != "GET":
                 return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
@@ -675,15 +629,7 @@ def _create_django_views(
             fmt = request.GET.get("format", "csv").lower()
             if fmt not in EXPORTERS:
                 return _problem(request, f"Unsupported format: {fmt}. Use csv, xlsx, or pdf", 400, "FORMAT_UNAVAILABLE")
-            items = storage.list_all(_table)
-
-            scope_filter = _get_scope(user, role)
-            if scope_filter:
-                items = [i for i in items if all(i.get(k) == v for k, v in scope_filter.items())]
-
-            params = request.GET.dict()
-            items = apply_search(apply_filters(items, params, field_names), params.get("search"), field_names)
-            items = apply_sorting(items, params.get("sort"), field_names)
+            items, _ = answer(access, _schema, user, role, request.GET.dict())
 
             all_fields = sorted(export_fields(_schema))
             requested = request.GET.get("fields", "")
@@ -707,8 +653,8 @@ def _create_django_views(
     if any(op in schema.permissions for op in ["read", "update", "delete"]):
 
         @_problems
-        def detail_view(request, item_id, _table=table, _fields=field_names, _schema=schema,
-                        _input=input_fields, _lookup=lookup_field):
+        def detail_view(request, item_id, _table=table, _schema=schema,
+                        _lookup=lookup_field):
             if request.method == "GET" and "read" in _schema.permissions:
                 user, role, err = _check_auth(request, "read")
                 if err:

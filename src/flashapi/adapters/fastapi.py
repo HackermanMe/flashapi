@@ -5,19 +5,19 @@ from datetime import date, datetime, time
 from typing import Any
 
 from fastapi import FastAPI, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, create_model
 
 from flashapi.core import importing
-from flashapi.core.access import MAX_BULK_ITEMS, Access, queryable_fields, same_origin
-from flashapi.core.effects import record_write
+from flashapi.core.access import MAX_BULK_ITEMS, Access, same_origin
+from flashapi.core.listing import answer
 from flashapi.core.operations import FlashAPIError, FlashOperations
 from flashapi.core.problem import MEDIA_TYPE, problem
 from flashapi.core.relations import find_expandable_fields, resolve_relations
 from flashapi.core.response import create_item_response, create_list_response
 from flashapi.core.schema import FieldType, Model, ModelSchema
-from flashapi.core.visibility import export_fields, filter_response, select_fields, writable_fields
-from flashapi.features import apply_filters, apply_search, apply_sorting, paginate
+from flashapi.core.visibility import export_fields, filter_response, select_fields
 from flashapi.features.dashboard import DASHBOARD_HTML, MetricsCollector
 from flashapi.features.export import CONTENT_TYPES, EXPORTERS
 from flashapi.features.health import get_health_check
@@ -49,7 +49,7 @@ FIELD_TYPE_TO_PYTHON = {
     FieldType.DATETIME: datetime,
     FieldType.TIME: time,
     FieldType.UUID: uuid.UUID,
-    FieldType.JSON: dict,
+    FieldType.JSON: dict | list,
     FieldType.BINARY: bytes,
 }
 
@@ -86,10 +86,6 @@ def _refused(request: Request, status: int) -> JSONResponse:
     return _problem(request, message, status, code)
 
 
-def _bad_reference(request: Request) -> JSONResponse:
-    return _problem(request, "Unknown reference", 400, "UNKNOWN_REFERENCE")
-
-
 def _too_many(request: Request) -> JSONResponse:
     return _problem(request, f"At most {MAX_BULK_ITEMS} items per request", 413, "TOO_MANY_ITEMS")
 
@@ -114,6 +110,7 @@ class FlashAPI:
         auth_backend=None,
         trusted_origins: list[str] | None = None,
         idempotency: bool | IdempotencyStore = False,
+        strict_filters: bool = True,
     ) -> None:
         self._app = FastAPI(
             title="FlashAPI",
@@ -123,6 +120,7 @@ class FlashAPI:
         )
         self._base_path = base_path.rstrip("/")
         self._engine = engine
+        self._strict_filters = strict_filters
         self._session_factory = None
         if engine is not None:
             from sqlalchemy.orm import sessionmaker
@@ -197,18 +195,8 @@ class FlashAPI:
         wrapper = model_entry if isinstance(model_entry, Model) else Model(model_entry)
 
         schema = inspect_model(wrapper.model_class, plural=wrapper.plural)
-        schema.permissions = wrapper.permissions
-        schema.soft_delete = wrapper.soft_delete
-        schema.audit = wrapper.audit
-        schema.lookup_field = wrapper.lookup_field
-        schema.access = wrapper.access
-        schema.scope = wrapper.scope
-        schema.tenant_field = wrapper.tenant_field
-        schema.owner_field = wrapper.owner_field
-        schema.current_user_field = wrapper.current_user_field
-
-        from flashapi.core.schema import validate_soft_delete
-        validate_soft_delete(wrapper.model_class, wrapper.soft_delete)
+        wrapper.configure(schema)
+        schema.strict_filters = self._strict_filters
 
         is_sa = hasattr(wrapper.model_class, "__table__") and hasattr(wrapper.model_class, "__tablename__")
 
@@ -218,8 +206,6 @@ class FlashAPI:
             self._auto_storage.ensure_table(schema, soft_delete=schema.soft_delete)
             storage = self._auto_storage
 
-        schema.cache_ttl = wrapper.cache_ttl
-        schema.importable, schema.import_max_rows = wrapper.importable, wrapper.import_max_rows
         storage = CachedStorage(storage, schema.cache_ttl)
         self._access.register(schema, storage)
         self._operations.register(schema, wrapper.model_class)
@@ -489,27 +475,8 @@ class FlashAPI:
         """The values a record must have for this user ({} for no restriction)."""
         return self._access.scope(user, role, schema)
 
-    def _get_performer(self, user) -> str:
-        if self._auth_backend is None or user is None:
-            return ""
-        return self._auth_backend.get_user_identifier(user)
-
-    def _record(self, schema: ModelSchema, action: str, record: dict, user, old: dict | None = None) -> None:
-        record_write(
-            schema, action, record, old=old, by=self._get_performer(user),
-            audit=self._audit, webhook=self._webhook, metrics=self._metrics,
-        )
-
-    async def _broadcast(self, schema: ModelSchema, action: str, record: dict) -> None:
-        from flashapi.features.websocket import EVENT_MAP, broadcast_event_async
-        event_type = EVENT_MAP.get(action)
-        if event_type:
-            await broadcast_event_async(schema.name, event_type, **self._access.event(schema, action, record))
-
     def _create_routes(self, schema: ModelSchema) -> None:
         table = schema.plural
-        field_names = queryable_fields(schema)
-        input_fields = writable_fields(schema)
         formatter = self._formatter
         storage = self._storages[table]
         expandable = find_expandable_fields(schema)
@@ -519,12 +486,12 @@ class FlashAPI:
         lookup_field = schema.lookup_field
 
         if "list" in schema.permissions:
-            self._add_list_route(table, field_names, formatter, storage, schema.name, expandable, model_schema)
+            self._add_list_route(table, formatter, storage, schema.name, expandable, model_schema)
             self._add_export_route(table, storage, schema.name, model_schema)
 
         if "create" in schema.permissions:
-            self._add_create_route(table, input_fields, formatter, storage, schema.name, create_model_cls, model_schema)
-            self._add_bulk_create_route(table, input_fields, formatter, storage, schema.name, model_schema)
+            self._add_create_route(table, formatter, storage, schema.name, create_model_cls, model_schema)
+            self._add_bulk_create_route(table, formatter, storage, schema.name, model_schema)
             if schema.importable:
                 self._add_import_routes(table, schema.name, model_schema)
 
@@ -538,20 +505,19 @@ class FlashAPI:
 
         if "update" in schema.permissions:
             # bulk first: /{item_id} would otherwise capture "bulk"
-            self._add_bulk_update_route(table, input_fields, formatter, storage, schema.name, model_schema, lookup_field)
-            self._add_update_route(table, input_fields, formatter, storage, schema.name, update_model_cls, model_schema, lookup_field)
+            self._add_bulk_update_route(table, formatter, storage, schema.name, model_schema, lookup_field)
+            self._add_update_route(table, formatter, storage, schema.name, update_model_cls, model_schema, lookup_field)
 
         if "delete" in schema.permissions:
             self._add_bulk_delete_route(table, storage, schema.name, model_schema, lookup_field)
             self._add_delete_route(table, storage, schema.name, lookup_field)
 
-    def _add_list_route(self, table, field_names, formatter, storage, tag, expandable, model_schema) -> None:
+    def _add_list_route(self, table, formatter, storage, tag, expandable, model_schema) -> None:
         bp = self._base_path
         metrics = self._metrics
-        supports_soft_delete = model_schema.soft_delete
 
         @self._app.get(f"{bp}/{table}", tags=[tag], name=f"{table}_list")
-        async def route(
+        def route(
             request: Request,
             page: int = Query(0, ge=0),
             size: int = Query(20, ge=1, le=100),
@@ -564,23 +530,14 @@ class FlashAPI:
             if err:
                 return err
 
-            only_deleted = deleted and supports_soft_delete
-            items = storage.cached_list_all(table, only_deleted=only_deleted)
-
-            scope_filter = self._get_scope_filter(user, role, model_schema)
-            if scope_filter:
-                items = [i for i in items if all(i.get(k) == v for k, v in scope_filter.items())]
-
-            params = dict(request.query_params)
-            items = apply_filters(items, params, field_names)
+            page_items, total = answer(
+                self._access, model_schema, user, role, dict(request.query_params),
+                page=page, size=size, deleted=deleted, cached=True,
+            )
             if search:
                 metrics.record("SEARCH", tag)
-            items = apply_search(items, search, field_names)
-            items = apply_sorting(items, sort, field_names)
-            page_items, total = paginate(items, page, size)
-
             if expand:
-                page_items = self._expand_items(request, page_items, expand, expandable)
+                page_items = self._access.expand(request, page_items, expand, expandable)
 
             metrics.record("READ", tag)
             page_items = [filter_response(item, model_schema) for item in page_items]
@@ -598,7 +555,7 @@ class FlashAPI:
         lf = lookup_field
 
         @self._app.get(f"{bp}/{table}/{{item_id}}", tags=[tag], name=f"{table}_read")
-        async def route(request: Request, item_id: str, expand: str | None = None):
+        def route(request: Request, item_id: str, expand: str | None = None):
             user, role, err = self._check_auth(request, "read", model_schema)
             if err:
                 return err
@@ -613,7 +570,7 @@ class FlashAPI:
                 return _problem(request, "Not found", 404, "NOT_FOUND")
 
             if expand:
-                item = self._expand_items(request, [item], expand, expandable)[0]
+                item = self._access.expand(request, [item], expand, expandable)[0]
 
             item = filter_response(item, model_schema)
 
@@ -632,7 +589,7 @@ class FlashAPI:
         access = self._access
 
         @self._app.get(f"{bp}/{table}/{{item_id}}/history", tags=[entity_name], name=f"{table}_history")
-        async def route(request: Request, item_id: str):
+        def route(request: Request, item_id: str):
             user, role, err = self._check_auth(request, "read", _schema)
             if err:
                 return err
@@ -644,11 +601,11 @@ class FlashAPI:
                 return _refused(request, 404)
             return {"data": history}
 
-    def _add_create_route(self, table, input_fields, formatter, storage, tag, body_model, model_schema) -> None:
+    def _add_create_route(self, table, formatter, storage, tag, body_model, model_schema) -> None:
         bp = self._base_path
 
         @self._app.post(f"{bp}/{table}", status_code=201, tags=[tag], name=f"{table}_create")
-        async def route(request: Request, body: body_model):
+        def route(request: Request, body: body_model):
             user, _, err = self._check_auth(request, "create", model_schema)
             if err:
                 return err
@@ -656,12 +613,12 @@ class FlashAPI:
             item = self._operations.create(model_schema.name, body.model_dump(exclude_unset=True), user=user)
             return create_item_response(filter_response(item, model_schema), formatter)
 
-    def _add_update_route(self, table, input_fields, formatter, storage, tag, body_model, model_schema, lookup_field="id") -> None:
+    def _add_update_route(self, table, formatter, storage, tag, body_model, model_schema, lookup_field="id") -> None:
         bp = self._base_path
         lf = lookup_field
 
         @self._app.put(f"{bp}/{table}/{{item_id}}", tags=[tag], name=f"{table}_update")
-        async def route(request: Request, item_id: str, body: body_model):
+        def route(request: Request, item_id: str, body: body_model):
             user, _, err = self._check_auth(request, "update", model_schema)
             if err:
                 return err
@@ -677,7 +634,7 @@ class FlashAPI:
         _model_schema = next(s for s in self._schemas if s.name == tag)
 
         @self._app.delete(f"{bp}/{table}/{{item_id}}", status_code=204, tags=[tag], name=f"{table}_delete")
-        async def route(request: Request, item_id: str):
+        def route(request: Request, item_id: str):
             user, _, err = self._check_auth(request, "delete", _model_schema)
             if err:
                 return err
@@ -689,7 +646,7 @@ class FlashAPI:
         bp = self._base_path
 
         @self._app.get(f"{bp}/{table}/export", tags=[tag], name=f"{table}_export")
-        async def route(request: Request, format: str = Query("csv"), fields: str = Query("")):
+        def route(request: Request, format: str = Query("csv"), fields: str = Query("")):
             user, role, err = self._check_auth(request, "export", model_schema)
             if err:
                 return err
@@ -697,16 +654,7 @@ class FlashAPI:
             fmt = format.lower()
             if fmt not in EXPORTERS:
                 return _problem(request, f"Unsupported format: {fmt}. Use csv, xlsx, or pdf", 400, "FORMAT_UNAVAILABLE")
-            items = storage.list_all(table)
-
-            scope_filter = self._get_scope_filter(user, role, model_schema)
-            if scope_filter:
-                items = [i for i in items if all(i.get(k) == v for k, v in scope_filter.items())]
-
-            params = dict(request.query_params)
-            queryable = queryable_fields(model_schema)
-            items = apply_search(apply_filters(items, params, queryable), params.get("search"), queryable)
-            items = apply_sorting(items, params.get("sort"), queryable)
+            items, _ = answer(self._access, model_schema, user, role, dict(request.query_params))
 
             all_fields = sorted(export_fields(model_schema))
             if fields:
@@ -732,7 +680,7 @@ class FlashAPI:
             return _problem(request, e.message, e.status, e.code)
 
         @self._app.get(f"{bp}/{table}/import/template", tags=[tag], name=f"{table}_import_template")
-        async def template(request: Request, format: str = Query("csv")):
+        def template(request: Request, format: str = Query("csv")):
             _, _, err = self._check_auth(request, "create", model_schema)
             if err:
                 return err
@@ -753,14 +701,14 @@ class FlashAPI:
             upload = (await request.form()).get("file")
             raw = None if upload is None or isinstance(upload, str) else await upload.read()
             try:
-                status, body, content_type = importing.handle(
-                    operations, model_schema, user, raw, getattr(upload, "filename", "") or "", request.query_params,
+                status, body, content_type = await run_in_threadpool(
+                    importing.handle, operations, model_schema, user, raw, getattr(upload, "filename", "") or "", request.query_params,
                 )
             except importing.ImportRefused as e:
                 return refused(request, e)
             return Response(body, status_code=status, media_type=content_type)
 
-    def _add_bulk_create_route(self, table, input_fields, formatter, storage, tag, model_schema) -> None:
+    def _add_bulk_create_route(self, table, formatter, storage, tag, model_schema) -> None:
         bp = self._base_path
 
         @self._app.post(f"{bp}/{table}/bulk", status_code=201, tags=[tag], name=f"{table}_bulk_create")
@@ -778,22 +726,25 @@ class FlashAPI:
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many(request)
 
-            succeeded = 0
-            failed = 0
-            results = []
-            for item_data in body:
-                try:
-                    item = self._operations.create(model_schema.name, item_data, user=user)
-                    results.append(filter_response(item, model_schema))
-                    succeeded += 1
-                except Exception:
-                    failed += 1
-            return {
-                "data": results,
-                "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
-            }
+            def work():
+                succeeded = 0
+                failed = 0
+                results = []
+                for item_data in body:
+                    try:
+                        item = self._operations.create(model_schema.name, item_data, user=user)
+                        results.append(filter_response(item, model_schema))
+                        succeeded += 1
+                    except Exception:
+                        failed += 1
+                return {
+                    "data": results,
+                    "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
+                }
 
-    def _add_bulk_update_route(self, table, input_fields, formatter, storage, tag, model_schema, lookup_field) -> None:
+            return await run_in_threadpool(work)
+
+    def _add_bulk_update_route(self, table, formatter, storage, tag, model_schema, lookup_field) -> None:
         bp = self._base_path
         lf = lookup_field
 
@@ -812,25 +763,28 @@ class FlashAPI:
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many(request)
 
-            succeeded = 0
-            failed = 0
-            results = []
-            for item_data in body:
-                try:
-                    item_id = item_data.get(lf)
-                    if item_id is None:
+            def work():
+                succeeded = 0
+                failed = 0
+                results = []
+                for item_data in body:
+                    try:
+                        item_id = item_data.get(lf)
+                        if item_id is None:
+                            failed += 1
+                            continue
+                        data = {k: v for k, v in item_data.items() if k != lf}
+                        item = self._operations.update(model_schema.name, _parse_lookup_id(str(item_id), lf), data, user=user)
+                        results.append(filter_response(item, model_schema))
+                        succeeded += 1
+                    except Exception:
                         failed += 1
-                        continue
-                    data = {k: v for k, v in item_data.items() if k != lf}
-                    item = self._operations.update(model_schema.name, _parse_lookup_id(str(item_id), lf), data, user=user)
-                    results.append(filter_response(item, model_schema))
-                    succeeded += 1
-                except Exception:
-                    failed += 1
-            return {
-                "data": results,
-                "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
-            }
+                return {
+                    "data": results,
+                    "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
+                }
+
+            return await run_in_threadpool(work)
 
     def _add_bulk_delete_route(self, table, storage, tag, model_schema, lookup_field) -> None:
         bp = self._base_path
@@ -851,25 +805,28 @@ class FlashAPI:
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many(request)
 
-            succeeded = 0
-            failed = 0
-            for item_id in body:
-                try:
-                    self._operations.delete(model_schema.name, _parse_lookup_id(str(item_id), lf), user=user)
-                    succeeded += 1
-                except Exception:
-                    failed += 1
-            return {
-                "data": [],
-                "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
-            }
+            def work():
+                succeeded = 0
+                failed = 0
+                for item_id in body:
+                    try:
+                        self._operations.delete(model_schema.name, _parse_lookup_id(str(item_id), lf), user=user)
+                        succeeded += 1
+                    except Exception:
+                        failed += 1
+                return {
+                    "data": [],
+                    "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
+                }
+
+            return await run_in_threadpool(work)
 
     def _add_restore_route(self, table, storage, tag, lookup_field="id", model_schema=None) -> None:
         bp = self._base_path
         lf = lookup_field
         _schema = model_schema
         @self._app.post(f"{bp}/{table}/{{item_id}}/restore", status_code=204, tags=[tag], name=f"{table}_restore")
-        async def route(request: Request, item_id: str):
+        def route(request: Request, item_id: str):
             user, _, err = self._check_auth(request, "delete", _schema)
             if err:
                 return err
@@ -887,7 +844,7 @@ class FlashAPI:
             tags=[parent_plural.title()],
             name=f"{parent_plural}_{child_plural}_nested",
         )
-        async def route(
+        def route(
             request: Request,
             parent_id: int,
             page: int = Query(0, ge=0),
@@ -904,33 +861,12 @@ class FlashAPI:
             if err:
                 return err
 
-            scope = self._get_scope_filter(user, role, child)
-            items = [
-                i for i in child_storage.list_all(child_plural)
-                if i.get(foreign_key) == parent_id and all(i.get(k) == v for k, v in scope.items())
-            ]
-            fields = queryable_fields(child)
-            items = apply_sorting(apply_search(items, search, fields), sort, fields)
-
-            page_items, total = paginate(items, page, size)
+            page_items, total = answer(
+                self._access, child, user, role, dict(request.query_params), page=page, size=size,
+                parent=(foreign_key, parent_id),
+            )
             page_items = [filter_response(item, child) for item in page_items]
             return create_list_response(page_items, total, page, size, formatter)
-
-    def _expand_items(self, request, items, expand_param, expandable):
-        expand_fields = [f.strip() for f in expand_param.split(",")]
-        expanded_items = []
-
-        for item in items:
-            item_copy = dict(item)
-            for field_name in expand_fields:
-                fk_value = item_copy.get(f"{field_name}_id")
-                if field_name in expandable and fk_value is not None:
-                    related = self._access.related(request, expandable[field_name], fk_value)
-                    if related:
-                        item_copy[field_name] = related
-            expanded_items.append(item_copy)
-
-        return expanded_items
 
     def _custom(self, method: str, path: str, tag: str, summary: str, entity, operation, id: str, kwargs: dict):
         """A route of your own. With `entity`, the rules of that model apply to it: see _with_rules."""

@@ -185,14 +185,31 @@ Response metadata:
 
 ## Filtering
 
-Filter by exact field value:
+Filter by exact field value, or with an operator after a dot:
 
 ```
 GET /api/products?category_id=3
-GET /api/orders?status=pending&customer_id=5
+GET /api/products?price.gte=100&price.lt=500
+GET /api/orders?status.in=pending,paid&note.isnull=true
 ```
 
-Multiple filters = AND logic.
+| Operator | Keeps the records whose field |
+|----------|-------------------------------|
+| `eq` (default), `neq` | is, is not this value |
+| `gt`, `gte`, `lt`, `lte` | is greater, at least, less, at most |
+| `contains`, `startswith`, `endswith` | contains, starts, ends with this text, in any case |
+| `in` | is one of these values, separated by commas |
+| `isnull` | is empty (`true`) or not (`false`) |
+
+Several filters are combined with AND. An empty field only matches `isnull=true`.
+
+Filters, search, sort and pages are done by the database. When a value does not fit the type of the
+field (`price=abc`), the records are read and compared in Python: same rules, slower.
+
+**A name that does not exist is refused.** `?pric.gte=100` answers 400 `UNKNOWN_FILTER` and lists the
+fields available, instead of returning every product. If your requests carry other parameters (a token
+your auth backend reads, for example), turn it off with `strict_filters=False` in `FlashAPI(...)`,
+`register_models(...)` or `generate_urls(...)`: unknown names are then ignored.
 
 ---
 
@@ -206,6 +223,8 @@ GET /api/products?sort=price,desc
 GET /api/products?sort=name        ← defaults to ascending
 ```
 
+Records without a value come last in both directions. An unknown field answers 400 `UNSUPPORTED_SORT`.
+
 ---
 
 ## Full-Text Search
@@ -216,7 +235,7 @@ Search across all text fields:
 GET /api/products?search=laptop
 ```
 
-Case-insensitive partial match across all string/text fields.
+Case-insensitive partial match on the visible string and text fields. Numbers and dates are not searched: filter on them.
 
 ---
 

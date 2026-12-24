@@ -29,7 +29,6 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
-
 MAX_TOPICS = 100
 MAX_TOPIC_LENGTH = 200
 

@@ -38,7 +38,9 @@ class CacheBackend(ABC):
 
 
 class InMemoryCache(CacheBackend):
-    """In-memory cache (for development/testing)."""
+    """In-memory cache, for one process."""
+
+    MAX_ENTRIES = 10_000  # each different query of a client is an entry
 
     def __init__(self):
         self._store: dict[str, tuple[Any, float]] = {}  # {key: (value, expire_at)}
@@ -53,6 +55,12 @@ class InMemoryCache(CacheBackend):
         return value
 
     def set(self, key: str, value: Any, ttl: int = 300) -> bool:
+        if len(self._store) >= self.MAX_ENTRIES and key not in self._store:
+            now = time.time()
+            self._store = {k: v for k, v in list(self._store.items()) if v[1] > now}
+            if len(self._store) >= self.MAX_ENTRIES:
+                # shortcut: drops everything when full; an LRU if a cache is ever that busy
+                self._store = {}
         self._store[key] = (value, time.time() + ttl)
         return True
 

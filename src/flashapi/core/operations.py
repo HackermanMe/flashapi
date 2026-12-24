@@ -14,22 +14,14 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Any
 
-from flashapi.core.access import Access, queryable_fields
+from flashapi.core.access import Access
 from flashapi.core.effects import record_write
+from flashapi.core.listing import build_query, fetch
+from flashapi.core.problem import FlashAPIError
 from flashapi.core.response import create_list_response
 from flashapi.core.schema import FlashAPIConfigError
 from flashapi.core.visibility import filter_input, filter_response, missing_fields
-from flashapi.features import apply_filters, apply_search, apply_sorting, paginate
-
-_STATUS = {"AUTHENTICATION_REQUIRED": 401, "NOT_FOUND": 404, "ACCESS_DENIED": 403, "UNKNOWN_REFERENCE": 400, "VALIDATION_FAILED": 400}
-
-
-class FlashAPIError(Exception):
-    """A refusal with a stable code. Out of a FlashAPI route it becomes a problem document."""
-
-    def __init__(self, code: str, message: str, **extra: Any) -> None:
-        super().__init__(message)
-        self.code, self.message, self.status, self.extra = code, message, _STATUS[code], extra
+from flashapi.features.pagination import MAX_SIZE
 
 
 class Record(dict):
@@ -73,13 +65,13 @@ class FlashOperations:
              sort: str | None = None, search: str | None = None, deleted: bool = False) -> Page:
         schema, role = self._resolve(entity, user)
         scope = self._access.scope(user, role, schema)
-        items = [] if scope is None else self._access.storages[schema.plural].list_all(
-            schema.plural, only_deleted=deleted and schema.soft_delete,
+        params = {k: str(v) for k, v in (filters or {}).items()}
+        page, size = max(0, page), min(max(1, size), MAX_SIZE)
+        query = build_query(
+            schema, {**params, "sort": sort, "search": search}, scope=scope, page=page, size=size,
+            only_deleted=deleted and schema.soft_delete,
         )
-        items = [i for i in items if all(i.get(k) == v for k, v in (scope or {}).items())]
-        fields = queryable_fields(schema)
-        items = apply_sorting(apply_search(apply_filters(items, filters or {}, fields), search, fields), sort, fields)
-        page_items, total = paginate(items, page, size)
+        page_items, total = ([], 0) if scope is None else fetch(self._access.storages[schema.plural], schema, query)
         return Page([Record(i, schema) for i in page_items], total, page, size)
 
     def history(self, entity, id, *, user=None) -> list[dict]:

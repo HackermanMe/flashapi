@@ -63,6 +63,7 @@ class ModelSchema:
     cache_ttl: int = 0  # 0: GET responses are not cached
     importable: bool = False
     import_max_rows: int = 10000
+    strict_filters: bool = True  # an unknown filter or sort is refused instead of ignored
 
 
 ALL_OPERATIONS = ["list", "read", "create", "update", "delete"]
@@ -142,6 +143,16 @@ class Model:
         self.importable = importable
         self.import_max_rows = import_max_rows
         self.permissions = self._resolve_permissions(readonly, exclude, only)
+
+    def configure(self, schema: ModelSchema) -> ModelSchema:
+        """Put these options on the inspected schema."""
+        for name in (
+            "permissions", "soft_delete", "audit", "lookup_field", "access", "scope", "tenant_field", "owner_field",
+            "current_user_field", "cache_ttl", "importable", "import_max_rows",
+        ):
+            setattr(schema, name, getattr(self, name))
+        validate_soft_delete(self.model_class, self.soft_delete)
+        return schema
 
     def _resolve_permissions(
         self,

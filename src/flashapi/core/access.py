@@ -118,6 +118,24 @@ class Access:
         record = self.readable(user, role, schema, item_id)
         return None if record is None else filter_response(record, schema)
 
+    def expand(self, request, items: list[dict], wanted: str, expandable: dict[str, str]) -> list[dict]:
+        """?expand=author,publisher: the related records next to each item. Each one is read once."""
+        names = [n for n in dict.fromkeys(part.strip() for part in wanted.split(",")) if n in expandable]
+        seen: dict = {}
+        expanded = []
+        for item in items:
+            item = dict(item)
+            for name in names:
+                key = (expandable[name], item.get(f"{name}_id"))
+                if key[1] is None:
+                    continue
+                if key not in seen:
+                    seen[key] = self.related(request, *key)
+                if seen[key]:
+                    item[name] = seen[key]
+            expanded.append(item)
+        return expanded
+
     def references_allowed(self, user, role: str, schema: ModelSchema, data: dict) -> bool:
         """Whether the relations written point inside the scope of the user."""
         for f in schema.fields:
@@ -139,8 +157,7 @@ class Access:
 
     def find_any(self, schema: ModelSchema, item_id, lookup_field: str = "id") -> dict | None:
         """Like storage.get, soft-deleted records included."""
-        records = self.storages[schema.plural].list_all(schema.plural, include_deleted=True)
-        return next((r for r in records if str(r.get(lookup_field)) == str(item_id)), None)
+        return self.storages[schema.plural].get_any(schema.plural, item_id, lookup_field=lookup_field)
 
     def may_restore(self, user, role: str, schema: ModelSchema, item_id, lookup_field: str):
         """The deleted record if it is in the scope of the user, else None."""

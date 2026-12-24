@@ -13,7 +13,7 @@ FIELD_TYPE_TO_OPENAPI = {
     FieldType.DATETIME: {"type": "string", "format": "date-time"},
     FieldType.TIME: {"type": "string", "format": "time"},
     FieldType.UUID: {"type": "string", "format": "uuid"},
-    FieldType.JSON: {"type": "object"},
+    FieldType.JSON: {"type": ["object", "array"]},
     FieldType.TEXT: {"type": "string"},
     FieldType.BINARY: {"type": "string", "format": "binary"},
 }

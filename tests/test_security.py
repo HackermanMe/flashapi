@@ -114,8 +114,11 @@ def test_a_record_of_another_tenant_cannot_be_referenced(api):
 @pytest.mark.parametrize("query", ["search=s3cr", "password=s3cret", "password.startswith=s3"])
 def test_hidden_fields_cannot_be_probed(api, query):
     api("post", "/api/schools", A, {"name": "Other", "password": "zzz"})
-    expected = 0 if query.startswith("search") else 2  # an unknown filter is ignored
-    assert len(api("get", f"/api/schools?{query}", A).body["data"]) == expected
+    answer = api("get", f"/api/schools?{query}", A)
+    if query.startswith("search"):
+        assert answer.body["data"] == []
+    else:  # the same answer as for a field that does not exist
+        assert (answer.status, answer.body["code"]) == (400, "UNKNOWN_FILTER")
 
 
 def test_update_cannot_move_a_record_to_another_tenant(api):
