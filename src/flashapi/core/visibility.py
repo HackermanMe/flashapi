@@ -22,6 +22,8 @@ def writable_fields(schema: ModelSchema) -> set[str]:
         f.name for f in schema.fields
         if not f.hidden and not f.readonly and not f.primary_key
         and not f.auto_generated and not f.auto
+        # only a delete sets the deletion date: the right to update is not the right to delete
+        and not (schema.soft_delete and f.name == "deleted_at")
     }
 
 

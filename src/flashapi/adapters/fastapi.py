@@ -17,7 +17,7 @@ from flashapi.core.problem import MEDIA_TYPE, problem
 from flashapi.core.relations import find_expandable_fields, resolve_relations
 from flashapi.core.response import create_item_response, create_list_response
 from flashapi.core.schema import FieldType, Model, ModelSchema
-from flashapi.core.visibility import export_fields, filter_response, select_fields
+from flashapi.core.visibility import export_fields, filter_response, select_fields, writable_fields
 from flashapi.docs.openapi import generate_openapi_schema
 from flashapi.features.dashboard import DASHBOARD_HTML, MetricsCollector
 from flashapi.features.export import CONTENT_TYPES, EXPORTERS
@@ -58,12 +58,13 @@ FIELD_TYPE_TO_PYTHON = {
 
 def _build_pydantic_model(schema: ModelSchema, *, all_optional: bool = False) -> type[BaseModel]:
     fields = {}
+    writable = writable_fields(schema)
     for f in schema.fields:
         if f.primary_key and f.auto_generated:
             continue
-        if f.auto_generated or f.auto:
+        if not f.primary_key and f.name not in writable:
             continue
-        if f.hidden or f.readonly:
+        if f.auto_generated or f.auto or f.hidden or f.readonly:
             continue
         python_type = FIELD_TYPE_TO_PYTHON.get(f.type, str)
         if f.required and not all_optional:
