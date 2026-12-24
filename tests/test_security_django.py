@@ -371,3 +371,11 @@ def test_generated_routes_refuse_with_problem_documents(api):
     assert client.post("/api/notes/999/restore/", headers=A).json()["code"] == "NOT_FOUND"
     unknown = client.post("/api/parts/", {"name": "x"}, content_type="application/json", headers=B)
     assert unknown.status_code == 201  # another tenant creates in its own tenant
+
+
+def test_an_export_keeps_the_filters_of_the_list(api):
+    client, _ = api
+    for label in ("beta", "alpha", "other"):
+        Invoice.objects.create(label=label)
+    lines = client.get("/api/invoices/export/?format=csv&label.contains=a&sort=label,desc&fields=label", headers=BEA).content.decode("utf-8-sig").split()
+    assert lines == ["label", "beta", "alpha"]

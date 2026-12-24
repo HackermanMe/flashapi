@@ -47,6 +47,7 @@ def register_models(
     docs: bool = True,
     formatter: Callable | None = None,
     webhook_urls: list[str] | None = None,
+    webhook_secret: str | None = None,
     rate_limit: int | None = None,
     rate_window: int = 60,
     auth_backend=None,
@@ -78,7 +79,7 @@ def register_models(
     webhook = None
     if webhook_urls:
         from flashapi.features.webhooks import WebhookDispatcher
-        webhook = WebhookDispatcher(webhook_urls)
+        webhook = WebhookDispatcher(webhook_urls, secret=webhook_secret)
 
     # Rate limiting
     rate_limiter = None
@@ -183,8 +184,6 @@ def _add_websocket_route(app, base_path: str, auth_backend=None, origins=None) -
     except ImportError:
         return
 
-    import json
-
     from flask import request
 
     from flashapi.features.websocket import get_hub
@@ -220,18 +219,7 @@ def _add_websocket_route(app, base_path: str, auth_backend=None, origins=None) -
                 text = ws.receive()
                 if text is None:
                     break
-                try:
-                    msg = json.loads(text)
-                except (json.JSONDecodeError, ValueError):
-                    continue
-
-                action = msg.get("action")
-                topic = msg.get("topic", "")
-
-                if action == "subscribe" and topic:
-                    hub.subscribe(topic, conn)
-                elif action == "unsubscribe" and topic:
-                    hub.unsubscribe(topic, conn)
+                hub.handle(text, conn)
         except Exception:
             pass
         finally:
@@ -798,6 +786,10 @@ def _create_flask_routes(
             scope_filter = _get_scope(user, role)
             if scope_filter:
                 items = [i for i in items if all(i.get(k) == v for k, v in scope_filter.items())]
+
+            params = request.args.to_dict()
+            items = apply_search(apply_filters(items, params, field_names), params.get("search"), field_names)
+            items = apply_sorting(items, params.get("sort"), field_names)
 
             all_fields = sorted(export_fields(_schema))
             requested = request.args.get("fields", "")

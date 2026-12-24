@@ -108,6 +108,7 @@ class FlashAPI:
         formatter: Callable | None = None,
         audit: bool = True,
         webhook_urls: list[str] | None = None,
+        webhook_secret: str | None = None,
         rate_limit: int | None = None,
         rate_window: int = 60,
         auth_backend=None,
@@ -141,7 +142,7 @@ class FlashAPI:
         self._webhook = None
         if webhook_urls:
             from flashapi.features.webhooks import WebhookDispatcher
-            self._webhook = WebhookDispatcher(webhook_urls)
+            self._webhook = WebhookDispatcher(webhook_urls, secret=webhook_secret)
 
         # Idempotency, added first so that the rate limiter wraps it
         guard = Idempotency.from_option(idempotency, auth_backend)
@@ -314,7 +315,6 @@ class FlashAPI:
 
     def _add_websocket_route(self) -> None:
         import asyncio
-        import json
 
         from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -353,20 +353,10 @@ class FlashAPI:
                 conn.user = None  # this backend cannot read a WebSocket: protected events stay private
             try:
                 while True:
-                    text = await websocket.receive_text()
-                    try:
-                        msg = json.loads(text)
-                    except (json.JSONDecodeError, ValueError):
-                        continue
-
-                    action = msg.get("action")
-                    topic = msg.get("topic", "")
-
-                    if action == "subscribe" and topic:
-                        hub.subscribe(topic, conn)
-                    elif action == "unsubscribe" and topic:
-                        hub.unsubscribe(topic, conn)
+                    hub.handle(await websocket.receive_text(), conn)
             except WebSocketDisconnect:
+                pass
+            finally:
                 hub.remove_connection(conn)
 
     def _add_api_root(self) -> None:
@@ -713,6 +703,11 @@ class FlashAPI:
             if scope_filter:
                 items = [i for i in items if all(i.get(k) == v for k, v in scope_filter.items())]
 
+            params = dict(request.query_params)
+            queryable = queryable_fields(model_schema)
+            items = apply_search(apply_filters(items, params, queryable), params.get("search"), queryable)
+            items = apply_sorting(items, params.get("sort"), queryable)
+
             all_fields = sorted(export_fields(model_schema))
             if fields:
                 export_cols = [f for f in fields.split(",") if f in all_fields]
@@ -774,7 +769,10 @@ class FlashAPI:
             if err:
                 return err
 
-            body = await request.json()
+            try:
+                body = await request.json()
+            except ValueError:
+                return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
             if not isinstance(body, list):
                 return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
             if len(body) > MAX_BULK_ITEMS:
@@ -805,7 +803,10 @@ class FlashAPI:
             if err:
                 return err
 
-            body = await request.json()
+            try:
+                body = await request.json()
+            except ValueError:
+                return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
             if not isinstance(body, list):
                 return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
             if len(body) > MAX_BULK_ITEMS:
@@ -841,7 +842,10 @@ class FlashAPI:
             if err:
                 return err
 
-            body = await request.json()
+            try:
+                body = await request.json()
+            except ValueError:
+                return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
             if not isinstance(body, list):
                 return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
             if len(body) > MAX_BULK_ITEMS:

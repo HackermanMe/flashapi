@@ -43,6 +43,7 @@ def generate_urls(
     docs: bool = True,
     formatter: Callable | None = None,
     webhook_urls: list[str] | None = None,
+    webhook_secret: str | None = None,
     rate_limit: int | None = None,
     rate_window: int = 60,
     auth_backend=None,
@@ -59,7 +60,7 @@ def generate_urls(
     webhook = None
     if webhook_urls:
         from flashapi.features.webhooks import WebhookDispatcher
-        webhook = WebhookDispatcher(webhook_urls)
+        webhook = WebhookDispatcher(webhook_urls, secret=webhook_secret)
 
     # Rate limiting
     rate_limiter = None
@@ -679,6 +680,10 @@ def _create_django_views(
             scope_filter = _get_scope(user, role)
             if scope_filter:
                 items = [i for i in items if all(i.get(k) == v for k, v in scope_filter.items())]
+
+            params = request.GET.dict()
+            items = apply_search(apply_filters(items, params, field_names), params.get("search"), field_names)
+            items = apply_sorting(items, params.get("sort"), field_names)
 
             all_fields = sorted(export_fields(_schema))
             requested = request.GET.get("fields", "")

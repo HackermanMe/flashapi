@@ -30,6 +30,10 @@ import json
 from datetime import datetime, timezone
 
 
+MAX_TOPICS = 100
+MAX_TOPIC_LENGTH = 200
+
+
 class WebSocketHub:
     """In-memory pub/sub hub for WebSocket connections.
 
@@ -38,6 +42,24 @@ class WebSocketHub:
 
     def __init__(self) -> None:
         self._subscribers: dict[str, set] = {}
+
+    def handle(self, text: str, connection) -> None:
+        """A message of a client. Anything that is not a valid request is ignored."""
+        try:
+            message = json.loads(text)
+        except ValueError:
+            return
+        if not isinstance(message, dict):
+            return
+        action, topic = message.get("action"), message.get("topic")
+        if not isinstance(topic, str) or not topic:
+            return
+        if action == "subscribe":
+            held = sum(connection in subscribers for subscribers in self._subscribers.values())
+            if len(topic) <= MAX_TOPIC_LENGTH and held < MAX_TOPICS:
+                self.subscribe(topic, connection)
+        elif action == "unsubscribe":
+            self.unsubscribe(topic, connection)
 
     def subscribe(self, topic: str, connection) -> None:
         if topic not in self._subscribers:

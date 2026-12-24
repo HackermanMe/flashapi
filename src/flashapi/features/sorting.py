@@ -20,4 +20,7 @@ def apply_sorting(
     if field_name not in valid_fields:
         return items
 
-    return sorted(items, key=lambda x: x.get(field_name, ""), reverse=descending)
+    # a missing value compares with nothing: those records come last
+    known = [item for item in items if item.get(field_name) is not None]
+    unknown = [item for item in items if item.get(field_name) is None]
+    return sorted(known, key=lambda x: x[field_name], reverse=descending) + unknown

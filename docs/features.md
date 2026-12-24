@@ -353,6 +353,12 @@ GET /api/products/export?format=xlsx
 GET /api/products/export?format=pdf
 ```
 
+The filters, the search and the sort of the list apply to the export too:
+
+```
+GET /api/products/export?format=csv&price.gte=100&sort=name,asc
+```
+
 ### Sélectionner les champs
 
 Le paramètre `fields` permet de choisir quels champs exporter (séparés par des virgules) :
@@ -501,6 +507,15 @@ urlpatterns = [
 |--------|---------|
 | `X-FlashAPI-Event` | `CREATE`, `UPDATE`, `DELETE` |
 | `X-FlashAPI-Entity` | `Product` |
+| `X-FlashAPI-Signature` | `sha256=` and the HMAC-SHA256 of the body, when `webhook_secret` is set |
+
+Pass `webhook_secret="..."` next to `webhook_urls`, and check the signature before you trust a request:
+
+```python
+expected = "sha256=" + hmac.new(secret.encode(), request_body, hashlib.sha256).hexdigest()
+if not hmac.compare_digest(expected, signature_header):
+    ...  # refuse it
+```
 
 ### Behavior
 
