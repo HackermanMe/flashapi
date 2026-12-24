@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.7.0](https://github.com/HackermanMe/flashapi/compare/v0.6.0...v0.7.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* GET /{id}/history and operations.history() start with the latest change instead of the oldest.
+* ?price=abc on a number answers 400 INVALID_NUMBER instead of an empty list. strict_filters=False keeps the previous answer.
+* filter, search, sort and paginate in the database, refuse unknown filters
+
+### Features
+
+* describe the models to interfaces and enforce the limits they declare ([2a61f8f](https://github.com/HackermanMe/flashapi/commit/2a61f8f0ca269e453b6741aa885547723c41942b))
+* filter, search, sort and paginate in the database, refuse unknown filters ([8af1e09](https://github.com/HackermanMe/flashapi/commit/8af1e099596e5f61617ad1b2eef6ed2f61d5a8aa))
+* give the figures of a list, per group ([ab61cb1](https://github.com/HackermanMe/flashapi/commit/ab61cb1f398f611fdab713b332056ab504007191))
+* give the history with the latest change first, as the Java server does ([6984fee](https://github.com/HackermanMe/flashapi/commit/6984fee453ca179a6023c6e5ed9bfea4517846e5))
+* MCP server for AI agents and an audit trail kept in your database ([e699bd9](https://github.com/HackermanMe/flashapi/commit/e699bd96810839cc6853c6a203d834ec09209846))
+* **mcp:** let the application show the approvals on its own page ([2c63541](https://github.com/HackermanMe/flashapi/commit/2c63541702c61912816abf447553d221c2c083fe))
+* refuse a filter value the field cannot hold, and test the contract shared with the Java server and the client ([ab56ec0](https://github.com/HackermanMe/flashapi/commit/ab56ec07068d5f740cc7a3a0e4c581dfabf60b59))
+* run your code around every write with hooks ([9d5d796](https://github.com/HackermanMe/flashapi/commit/9d5d796bb09c8dbdd49a54ded014c326bf4c6aed))
+
+
+### Bug Fixes
+
+* answer 409 with the field, and not 500, when the database refuses a duplicate or a record still in use ([9d5d796](https://github.com/HackermanMe/flashapi/commit/9d5d796bb09c8dbdd49a54ded014c326bf4c6aed))
+* apply filters to exports, survive malformed input, sign webhooks and forget old clients ([8d1bf6a](https://github.com/HackermanMe/flashapi/commit/8d1bf6a08b4803c5f36ede2368373588575e0c44))
+* **django:** refuse bulk updates and deletes on a model that does not allow them ([9d5d796](https://github.com/HackermanMe/flashapi/commit/9d5d796bb09c8dbdd49a54ded014c326bf4c6aed))
+* give the installed version in flashapi.__version__ ([9d5d796](https://github.com/HackermanMe/flashapi/commit/9d5d796bb09c8dbdd49a54ded014c326bf4c6aed))
+* make every export readable, typed and importable back, and keep JSON and enum columns intact ([8c3438b](https://github.com/HackermanMe/flashapi/commit/8c3438b344cd3ff695622ab2ab4ee0e614a23880))
+* refuse the deletion date in a write, only a delete sets it ([58300dc](https://github.com/HackermanMe/flashapi/commit/58300dc7a4c7fcae8598e7b685db41e10f275068))
+* say in bulk answers which items were refused and why ([9d5d796](https://github.com/HackermanMe/flashapi/commit/9d5d796bb09c8dbdd49a54ded014c326bf4c6aed))
+
+
+### Documentation
+
+* say which version brings the conflicts and the bulk errors ([ee774a6](https://github.com/HackermanMe/flashapi/commit/ee774a66a8d00ac8c93c58d9348cd04289e7abf1))
+
 ## [0.6.0](https://github.com/HackermanMe/flashapi/compare/v0.5.0...v0.6.0) (2026-12-19)
 
 
