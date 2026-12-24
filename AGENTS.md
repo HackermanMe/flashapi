@@ -21,7 +21,8 @@ Python 3.10 is supported: no newer syntax or standard library.
 | `core/operations.py` | Writes and reads with all their effects. Routes, imports, agents and user code go through it |
 | `core/hooks.py`, `core/bulk.py` | The code of the application around writes, and the bulk routes |
 | `core/listing.py` | Filters, search, sort, pages |
-| `storage/` | SQLite (Pydantic, dataclass), SQLAlchemy, Django ORM. `query()` answers in SQL or returns `None` |
+| `core/stats.py` | Figures about the records of a list |
+| `storage/` | SQLite (Pydantic, dataclass), SQLAlchemy, Django ORM. `query()` and `stats()` answer in SQL or return `None` |
 | `features/mcp.py` | The MCP server |
 | `features/audit.py` | The audit trail, one class per database |
 | `tests/contract/` | The cases shared with the other repositories |

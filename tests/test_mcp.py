@@ -166,7 +166,7 @@ def same_tool_names(monkeypatch, request):
 
 
 def _rename(name):
-    return name if name == "list_parcels" else name.replace("parcel", "dj_parcel")
+    return name if name in ("list_parcels", "stats_parcels") else name.replace("parcel", "dj_parcel")
 
 
 def _back(name):
@@ -195,7 +195,7 @@ def test_it_is_off_by_default(build):
 
 
 def test_the_caller_only_sees_the_tools_they_may_use(http):
-    assert set(http.tools(ANN)) == {"list_parcels", "get_parcel", "parcel_history", "create_parcel"}
+    assert set(http.tools(ANN)) == {"list_parcels", "stats_parcels", "get_parcel", "parcel_history", "create_parcel"}
     assert set(http.tools(BOSS)) == set(http.tools(ANN)) | {"update_parcel", "delete_parcel"}
     assert http.rpc("tools/list", user={})[0] == 401
 
@@ -326,7 +326,7 @@ def test_the_audit_tells_an_agent_from_a_person(http):
 
 
 def test_you_choose_the_models_and_the_operations(build):
-    assert set(build(MCP(secret=SECRET), mcp=["list"]).tools()) == {"list_parcels"}
+    assert set(build(MCP(secret=SECRET), mcp=["list"]).tools()) == {"list_parcels", "stats_parcels"}
     assert build(MCP(secret=SECRET), mcp=False).tools() == {}
 
 

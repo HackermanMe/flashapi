@@ -11,6 +11,7 @@ from uuid import UUID
 
 from flashapi.core.listing import beyond_reach
 from flashapi.core.schema import FieldType, ModelSchema
+from flashapi.core.stats import UNITS
 from flashapi.features.filtering import Untranslatable, typed, typed_scope
 from flashapi.storage.base import Storage
 
@@ -211,21 +212,28 @@ class AutoStorage(Storage):
             return f"{column} IN ({', '.join('?' * len(values))})", values
         return f"{column} {_COMPARE[f.op]} ?", [typed(kind, f.value)]
 
+    def _source(self, table: str, query) -> tuple[str, list]:
+        """FROM and WHERE of what a query matches, with the values. Raises Untranslatable."""
+        where, values = [], []
+        for f in query.filters:
+            condition, bound = self._condition(table, f)
+            where.append(condition)
+            values += bound
+        for name, value in query.scope.items():
+            where.append(f"{_validate_identifier(name)} = ?")
+            values.append(typed_scope(self._kind(table, name), value))
+        if query.search:
+            found = [f"flash_lower({_validate_identifier(name)}) LIKE ? ESCAPE '!'" for name in query.search_fields]
+            where.append(f"({' OR '.join(found)})" if found else "0")
+            values += [f"%{_like(query.search)}%"] * len(found)
+        if table in self._soft_delete_tables:
+            where.append(f"deleted_at IS {'NOT ' if query.only_deleted else ''}NULL")
+        return f"FROM {_validate_identifier(table)}" + (f" WHERE {' AND '.join(where)}" if where else ""), values
+
     @_one_at_a_time
     def query(self, table: str, query) -> tuple[list[dict[str, Any]], int] | None:
-        where, values = [], []
         try:
-            for f in query.filters:
-                condition, bound = self._condition(table, f)
-                where.append(condition)
-                values += bound
-            for name, value in query.scope.items():
-                where.append(f"{_validate_identifier(name)} = ?")
-                values.append(typed_scope(self._kind(table, name), value))
-            if query.search:
-                found = [f"flash_lower({_validate_identifier(name)}) LIKE ? ESCAPE '!'" for name in query.search_fields]
-                where.append(f"({' OR '.join(found)})" if found else "0")
-                values += [f"%{_like(query.search)}%"] * len(found)
+            source, values = self._source(table, query)
             order = "rowid"
             if query.sort:
                 name, descending = query.sort
@@ -234,16 +242,35 @@ class AutoStorage(Storage):
                 order = f"{column} IS NULL, {column} {'DESC' if descending else 'ASC'}, rowid"
         except Untranslatable:
             return None
-        if table in self._soft_delete_tables:
-            where.append(f"deleted_at IS {'NOT ' if query.only_deleted else ''}NULL")
-
-        source = f"FROM {_validate_identifier(table)}" + (f" WHERE {' AND '.join(where)}" if where else "")
         total = self._conn.execute(f"SELECT COUNT(*) {source}", values).fetchone()[0]
         if beyond_reach(query):
             return [], total
         page = "" if query.limit is None else f" LIMIT {int(query.limit)} OFFSET {int(query.offset)}"
         rows = self._conn.execute(f"SELECT * {source} ORDER BY {order}{page}", values).fetchall()
         return [self._strip_internal(dict(row), table) for row in rows], total
+
+    @_one_at_a_time
+    def stats(self, table: str, plan) -> list[tuple] | None:
+        try:
+            source, values = self._source(table, plan.query)
+            kind = self._kind(table, plan.group) if plan.group else None
+            for _, field in plan.metrics:
+                self._kind(table, field)
+        except Untranslatable:
+            return None
+        group = _validate_identifier(plan.group) if plan.group else "NULL"
+        if plan.unit:
+            group = f"substr({group}, 1, {UNITS[plan.unit]})"
+        figures = [group, "COUNT(*)", *(f"{f.upper()}({_validate_identifier(name)})" for f, name in plan.metrics)]
+        order = figures[plan.order]
+        sql = f"SELECT {', '.join(figures)} {source}"
+        if plan.group:
+            sql += (f" GROUP BY {group} ORDER BY {order} IS NULL, {order} {'DESC' if plan.descending else 'ASC'}, "
+                    f"{group} IS NULL, {group} LIMIT {int(plan.limit) + 1}")
+        rows = [tuple(row) for row in self._conn.execute(sql, values)]
+        if kind == FieldType.BOOLEAN:
+            rows = [(None if group is None else bool(group), *figures) for group, *figures in rows]
+        return rows
 
     @_one_at_a_time
     def update(self, table: str, item_id: int | str, data: dict[str, Any], *, lookup_field: str = "id") -> dict[str, Any] | None:

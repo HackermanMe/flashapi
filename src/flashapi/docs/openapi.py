@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from flashapi.core import stats
 from flashapi.core.listing import available_fields
 from flashapi.core.schema import FieldSchema, FieldType, ModelSchema
 from flashapi.core.visibility import response_fields, writable_fields
@@ -76,6 +77,22 @@ def generate_openapi_schema(
         },
         "x-flashapi": describe(schemas),
     }
+
+
+_FIGURES = {"type": "object", "additionalProperties": {"type": ["number", "null"]}}
+STATS_SCHEMA = {
+    "type": "object", "required": ["data", "meta"], "properties": {
+        "data": {"type": "array", "items": {
+            "type": "object", "required": ["count"], "properties": {
+                "group": {"type": ["string", "number", "boolean", "null"]},
+                "count": {"type": "integer"}, **dict.fromkeys(stats.FUNCTIONS, _FIGURES),
+            },
+        }},
+        "meta": {"type": "object", "required": ["total", "truncated"], "properties": {
+            "total": {"type": "integer"}, "truncated": {"type": "boolean"},
+        }},
+    },
+}
 
 
 def field_schema(field: FieldSchema) -> dict:
@@ -304,6 +321,31 @@ def _build_paths(schema: ModelSchema, trailing_slash: bool = False) -> dict:
                 "responses": {
                     "200": {"description": "Export file"},
                 },
+            },
+        }
+
+    if schema.has_stats:
+        def param(name, description, **kind):
+            return {"name": name, "in": "query", "schema": kind or {"type": "string"}, "description": description}
+
+        paths[f"/{table}/stats{suffix}"] = {
+            "get": {
+                "tags": [tag],
+                "summary": f"Figures about {table}: how many, sums, averages, per group",
+                "parameters": [
+                    param("groupBy", "One of " + ", ".join(stats.groupable(schema))
+                          + ". A date is cut with :day, :month or :year"),
+                    param("metrics", "Comma-separated sum:field, avg:field, min:field, max:field. Fields: "
+                          + (", ".join(stats.measurable(schema)) or "none")),
+                    param("sort", "count, group or one of the metrics, then ,asc or ,desc"),
+                    param("size", "The most groups to give", type="integer", minimum=1, maximum=stats.MAX_GROUPS,
+                          default=stats.DEFAULT_GROUPS),
+                    param("search", "Same as in the list, like the filters"),
+                ],
+                "responses": {"200": {
+                    "description": "One row per group",
+                    "content": {"application/json": {"schema": STATS_SCHEMA}},
+                }},
             },
         }
 

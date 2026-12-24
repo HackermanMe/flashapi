@@ -88,16 +88,21 @@ def _fetch(storage, schema: ModelSchema, query: Query) -> tuple[list[dict], int]
     answer = storage.query(schema.plural, query)
     if answer is not None:
         return answer
-    items = [
-        item for item in storage.list_all(schema.plural, only_deleted=query.only_deleted)
-        if all(item.get(k) == v for k, v in query.scope.items()) and keep(item, query.filters)
-    ]
-    items = apply_search(items, query.search, set(query.search_fields))
+    items = matching(storage, schema, query)
     if query.sort:
         name, descending = query.sort
         items = apply_sorting(items, f"{name},{'desc' if descending else 'asc'}", {name})
     end = None if query.limit is None else query.offset + query.limit
     return items[query.offset:end], len(items)
+
+
+def matching(storage, schema: ModelSchema, query: Query) -> list[dict]:
+    """Every record of the query, read and filtered here."""
+    items = [
+        item for item in storage.list_all(schema.plural, only_deleted=query.only_deleted)
+        if all(item.get(k) == v for k, v in query.scope.items()) and keep(item, query.filters)
+    ]
+    return apply_search(items, query.search, set(query.search_fields))
 
 
 def beyond_reach(query: Query) -> bool:

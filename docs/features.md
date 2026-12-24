@@ -16,6 +16,7 @@
 - [Soft Delete & Restore](#soft-delete--restore)
 - [Bulk Operations](#bulk-operations)
 - [Export](#export)
+- [Figures](#figures)
 - [Import](import.md)
 - [Audit Trail](#audit-trail)
 - [Webhooks](#webhooks)
@@ -70,7 +71,7 @@ This gives a discoverable entry point - any client can `GET /api/` and know what
     "path": "products",
     "name": "Product",
     "key": "id",
-    "operations": ["list", "read", "create", "update", "delete", "restore", "history", "export", "import", "bulk", "realtime"],
+    "operations": ["list", "read", "create", "update", "delete", "restore", "history", "export", "stats", "import", "bulk", "realtime"],
     "fields": [
       { "name": "name", "type": "string", "maxLength": 80, "read": true, "create": true, "update": true, "required": true },
       { "name": "category_id", "type": "integer", "read": true, "create": true, "update": true, "required": false,
@@ -99,6 +100,7 @@ Every model you register gets endpoints automatically under `/api/`:
 | `POST` | `/api/{entities}/{id}/restore` | Restore a soft-deleted item | 204 / 404 | `soft_delete=True` |
 | `POST` | `/api/{entities}/bulk` | Bulk create | 201 | Always |
 | `GET` | `/api/{entities}/export` | Export data | 200 | Always |
+| `GET` | `/api/{entities}/stats` | Counts, sums and averages per group | 200 | Unless `stats=False` |
 | `GET` | `/api/{entities}/{id}/history` | Audit trail | 200 | `audit=True` |
 
 The base path (`/api`) is configurable:
@@ -442,6 +444,41 @@ Without `fields`, every exportable field is there, in the order of the model. Na
 Returns binary file with `Content-Disposition: attachment` header.
 
 Without the dependency, the answer is a **400** `FORMAT_UNAVAILABLE` that says what to install.
+
+---
+
+## Figures
+
+How many records match, and what their numbers add up to, for a dashboard or a report. The groups are made by the database:
+
+```
+GET /api/orders/stats?groupBy=status&metrics=sum:total,avg:total
+```
+
+```json
+{
+  "data": [
+    { "group": "paid", "count": 12, "sum": { "total": 340.5 }, "avg": { "total": 28.375 } },
+    { "group": "late", "count": 3, "sum": { "total": 90 }, "avg": { "total": 30 } }
+  ],
+  "meta": { "total": 15, "truncated": false }
+}
+```
+
+| Parameter | Value |
+|-----------|-------|
+| `groupBy` | A field. A date is cut with `:day` (the default), `:month` or `:year`: `groupBy=created_at:month` gives `"2026-12"`. Without it, one row covers everything and has no `group` |
+| `metrics` | `sum:`, `avg:`, `min:` or `max:` and a number of the model, separated by commas. `count` is always given |
+| `sort` | `count`, `group` or one of the metrics, then `,asc` or `,desc` |
+| `size` | The most groups to give: 100 by default, 1000 at most. `meta.truncated` says that there are more |
+
+The filters, the search and `deleted=true` of the list apply. Without `sort`, the largest groups come first. Dates come in the order of time, and when there are more than `size`, the most recent ones are kept.
+
+A `sum`, `avg`, `min` or `max` of nothing is `null`. Records without a value for the group make a group of their own, `null`, which comes last. Periods without any record are not in the answer.
+
+Whoever may list may ask, inside the same tenant and owner. Hidden and write-only fields are refused. Dates with a time zone are cut in the time zone of the database session (SQLAlchemy) or of `TIME_ZONE` (Django).
+
+`Model(Order, stats=False)` removes the route, for example when you have your own at that address. In your code: `ops.stats("Order", group_by="status", metrics=["sum:total"], user=user)`.
 
 ---
 

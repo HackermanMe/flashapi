@@ -6,6 +6,7 @@ from typing import Any
 
 from flashapi.core.listing import beyond_reach
 from flashapi.core.schema import FieldType
+from flashapi.core.stats import UNITS, label
 from flashapi.features.filtering import Untranslatable, typed, typed_scope
 from flashapi.storage.base import Storage
 
@@ -169,20 +170,31 @@ class SQLAlchemyStorage(Storage):
             raise Untranslatable
         return text.lower()
 
+    def _conditions(self, query) -> list:
+        """What a record must be to match. Raises Untranslatable or KeyError."""
+        from sqlalchemy import func, or_
+
+        columns = self._model.__table__.c
+        conditions = [self._condition(f) for f in query.filters]
+        for name, value in query.scope.items():
+            conditions.append(columns[name] == self._bound(name, typed_scope(self._kind(name), value)))
+        if query.search:
+            text = self._lowered(query.search)
+            conditions.append(or_(False, *(
+                func.lower(columns[name]).contains(text, autoescape=True)
+                for name in query.search_fields if self._kind(name) == FieldType.STRING
+            )))
+        if self._has_deleted_at:
+            deleted = columns[SOFT_DELETE_FIELD]
+            conditions.append(deleted.isnot(None) if query.only_deleted else deleted.is_(None))
+        return conditions
+
     def query(self, table: str, query) -> tuple[list[dict[str, Any]], int] | None:
-        from sqlalchemy import func, or_, select
+        from sqlalchemy import func, select
 
         columns = self._model.__table__.c
         try:
-            conditions = [self._condition(f) for f in query.filters]
-            for name, value in query.scope.items():
-                conditions.append(columns[name] == self._bound(name, typed_scope(self._kind(name), value)))
-            if query.search:
-                text = self._lowered(query.search)
-                conditions.append(or_(False, *(
-                    func.lower(columns[name]).contains(text, autoescape=True)
-                    for name in query.search_fields if self._kind(name) == FieldType.STRING
-                )))
+            conditions = self._conditions(query)
             order = list(self._model.__table__.primary_key.columns)
             if query.sort:
                 name, descending = query.sort
@@ -192,9 +204,6 @@ class SQLAlchemyStorage(Storage):
                 order = [column.is_(None), column.desc() if descending else column.asc(), *order]
         except (Untranslatable, KeyError):
             return None
-        if self._has_deleted_at:
-            deleted = columns[SOFT_DELETE_FIELD]
-            conditions.append(deleted.isnot(None) if query.only_deleted else deleted.is_(None))
 
         session = self._session_factory()
         try:
@@ -207,6 +216,37 @@ class SQLAlchemyStorage(Storage):
             return [self._to_dict(obj) for obj in session.scalars(rows)], total
         finally:
             session.close()
+
+    def stats(self, table: str, plan) -> list[tuple] | None:
+        from sqlalchemy import extract, func, select
+
+        columns = self._model.__table__.c
+        try:
+            conditions = self._conditions(plan.query)
+            groups = [columns[plan.group]] if plan.group else []
+            figures = [func.count(), *(getattr(func, f)(columns[name]) for f, name in plan.metrics)]
+        except (Untranslatable, KeyError):
+            return None
+        if plan.unit:
+            # the day of a date with a time zone is the one of the database session
+            units = list(UNITS)[:list(UNITS).index(plan.unit) + 1]
+            groups = [extract(unit, groups[0]) for unit in units]
+        rows = select(*groups, *figures).select_from(self._model).where(*conditions)
+        if groups:
+            keys = groups if plan.order == 0 else [figures[plan.order - 1]]
+            order = [keys[0].is_(None), *(key.desc() if plan.descending else key.asc() for key in keys)]
+            if plan.order:
+                order += [groups[0].is_(None), *groups]
+            rows = rows.group_by(*groups).order_by(*order).limit(plan.limit + 1)
+        session = self._session_factory()
+        try:
+            found = [tuple(row) for row in session.execute(rows)]
+        finally:
+            session.close()
+        size = len(groups)
+        return [(
+            label(row[:size]) if plan.unit else self._serialize_value(row[0]) if groups else None, *row[size:],
+        ) for row in found]
 
     def update(self, table: str, item_id: int | str, data: dict[str, Any], *, lookup_field: str = "id") -> dict[str, Any] | None:
         session = self._session_factory()

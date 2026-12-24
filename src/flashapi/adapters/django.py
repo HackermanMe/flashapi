@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from flashapi.core import importing
+from flashapi.core import importing, stats
 from flashapi.core.access import MAX_BULK_ITEMS, Access
 from flashapi.core.bulk import bulk
 from flashapi.core.custom_routes import (
@@ -536,6 +536,20 @@ def _create_django_views(
             return response
 
         patterns.append(path(f"{table}/export/", export_view, name=f"{table}_export"))
+
+    if schema.has_stats:
+        @_problems
+        def stats_view(request):
+            if request.method != "GET":
+                return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
+            user, role, err = _check_auth(request, "list")
+            if err:
+                return err
+            if metrics:
+                metrics.record("READ", entity_name)
+            return JsonResponse(stats.answer(access, schema, user, role, request.GET.dict()))
+
+        patterns.append(path(f"{table}/stats/", stats_view, name=f"{table}_stats"))
 
     # --- Detail (read, update, delete) ---
     if any(op in schema.permissions for op in ["read", "update", "delete"]):

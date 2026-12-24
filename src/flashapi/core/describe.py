@@ -33,6 +33,8 @@ def _operations(access, schema: ModelSchema, user, audited: bool, realtime: bool
         allowed.append("history")
     if "list" in schema.permissions and access.may(user, schema, "export"):
         allowed.append("export")
+    if "list" in allowed and schema.has_stats:
+        allowed.append("stats")
     if "create" in allowed and schema.importable:
         allowed.append("import")
     if {"create", "update", "delete"} & set(allowed):

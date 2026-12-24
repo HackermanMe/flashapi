@@ -93,6 +93,7 @@ PUT    /api/products/{id}      → Update
 DELETE /api/products/{id}      → Delete (hard delete by default)
 POST   /api/products/bulk      → Bulk create
 GET    /api/products/export    → Export (CSV/XLSX/PDF)
+GET    /api/products/stats     → Counts, sums and averages per group
 GET    /api/dashboard          → Live dashboard
 ```
 
@@ -163,6 +164,7 @@ For every model, FlashAPI generates:
 | `POST /api/{entities}/{id}/restore` | Restore deleted | `soft_delete=True` |
 | `POST /api/{entities}/bulk` | Bulk create | Always |
 | `GET /api/{entities}/export?format=csv` | Export (csv, xlsx, pdf) | Always |
+| `GET /api/{entities}/stats?groupBy=status` | Counts, sums and averages per group | Always |
 | `GET /api/{entities}/{id}/history` | Audit trail | `audit=True` |
 | `GET /api/dashboard` | Live metrics dashboard | Always |
 

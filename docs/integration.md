@@ -576,6 +576,7 @@ Model(
     scope=None,               # Data isolation. Default: None (no filtering).
     tenant_field=None,        # Column for tenant isolation.
     owner_field=None,         # Column for owner isolation.
+    stats=True,               # GET /api/{entities}/stats: counts, sums and averages.
     mcp=True,                 # Operations given to AI agents when mcp= is on. Default: all.
 )
 ```

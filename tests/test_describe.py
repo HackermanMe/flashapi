@@ -70,9 +70,9 @@ def described(client, user=None) -> dict:
 
 def test_each_caller_sees_what_they_may_do(client):
     assert {path: e["operations"] for path, e in described(client).items()} == {
-        "articles": ["list", "read", "export", "realtime"]}
+        "articles": ["list", "read", "export", "stats", "realtime"]}
     assert described(client, "ann")["articles"]["operations"] == [
-        "list", "read", "create", "update", "export", "bulk", "realtime"]
+        "list", "read", "create", "update", "export", "stats", "bulk", "realtime"]
     assert "delete" in described(client, "admin")["articles"]["operations"]
     assert list(described(client, "staff")) == ["categories", "articles"]
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from flashapi.core import importing
+from flashapi.core import importing, stats
 from flashapi.core.access import MAX_BULK_ITEMS, Access, same_origin
 from flashapi.core.bulk import bulk
 from flashapi.core.custom_routes import (
@@ -717,6 +717,16 @@ def _create_flask_routes(
                 mimetype=media_type,
                 headers={"Content-Disposition": f'attachment; filename="{filename}"'},
             )
+
+    if schema.has_stats:
+        @blueprint.route(f"/{table}/stats", methods=["GET"], endpoint=f"{table}_stats")
+        def show_stats():
+            user, role, err = _check_auth("list")
+            if err:
+                return err
+            if metrics:
+                metrics.record("READ", entity_name)
+            return jsonify(stats.answer(access, schema, user, role, request.args.to_dict()))
 
 
 def _add_health_routes(app, session_factory) -> None:

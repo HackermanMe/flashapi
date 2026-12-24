@@ -64,8 +64,13 @@ class ModelSchema:
     importable: bool = False
     import_max_rows: int = 10000
     mcp: bool | list[str] = True  # the operations given to agents when the MCP server is on
+    stats: bool = True  # the route of the figures, for whoever may list
     strict_filters: bool = True  # an unknown filter or sort is refused instead of ignored
 
+
+    @property
+    def has_stats(self) -> bool:
+        return self.stats and "list" in self.permissions
 
     @property
     def key(self) -> str:
@@ -136,6 +141,7 @@ class Model:
         importable: bool = False,
         import_max_rows: int = 10000,
         mcp: bool | list[str] = True,
+        stats: bool = True,
     ) -> None:
         self.model_class = model_class
         self.plural = plural
@@ -151,13 +157,14 @@ class Model:
         self.importable = importable
         self.import_max_rows = import_max_rows
         self.mcp = mcp
+        self.stats = stats
         self.permissions = self._resolve_permissions(readonly, exclude, only)
 
     def configure(self, schema: ModelSchema) -> ModelSchema:
         """Put these options on the inspected schema."""
         for name in (
             "permissions", "soft_delete", "audit", "lookup_field", "access", "scope", "tenant_field", "owner_field",
-            "current_user_field", "cache_ttl", "importable", "import_max_rows", "mcp",
+            "current_user_field", "cache_ttl", "importable", "import_max_rows", "mcp", "stats",
         ):
             setattr(schema, name, getattr(self, name))
         validate_soft_delete(self.model_class, self.soft_delete)

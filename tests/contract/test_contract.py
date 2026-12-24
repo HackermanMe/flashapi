@@ -164,6 +164,19 @@ def test_refused_exports(server, case):
     assert (status, answer["code"]) == (case["status"], case["code"])
 
 
+@_each("stats")
+def test_stats(server, case):
+    status, answer = server("GET", "/api/gadgets/stats?" + urlencode(case["query"]))
+    assert status == 200, answer
+    assert answer == {"data": case["data"], "meta": {"total": case["total"], "truncated": case["truncated"]}}
+
+
+@_each("refusedStats")
+def test_refused_stats(server, case):
+    status, answer = server("GET", "/api/gadgets/stats?" + urlencode(case["query"]))
+    assert (status, answer["code"]) == (case["status"], case["code"])
+
+
 def _rpc(server, method, params):
     status, answer = server("POST", "/api/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
     assert status == 200, answer

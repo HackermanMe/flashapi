@@ -9,7 +9,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, create_model
 
-from flashapi.core import importing
+from flashapi.core import importing, stats
 from flashapi.core.access import MAX_BULK_ITEMS, Access, same_origin
 from flashapi.core.bulk import bulk
 from flashapi.core.describe import describe as describe_for
@@ -553,6 +553,8 @@ class FlashAPI:
         if "list" in schema.permissions:
             self._add_list_route(table, formatter, storage, schema.name, expandable, model_schema)
             self._add_export_route(table, storage, schema.name, model_schema)
+            if schema.has_stats:
+                self._add_stats_route(table, schema.name, model_schema)
 
         if "create" in schema.permissions:
             self._add_create_route(table, formatter, storage, schema.name, create_model_cls, model_schema)
@@ -723,6 +725,23 @@ class FlashAPI:
                 media_type=media_type,
                 headers={"Content-Disposition": f'attachment; filename="{filename}"'},
             )
+
+    def _add_stats_route(self, table, tag, model_schema) -> None:
+        @self._app.get(f"{self._base_path}/{table}/stats", tags=[tag], name=f"{table}_stats")
+        def route(
+            request: Request,
+            groupBy: str | None = Query(None, description="A field, or a date with :day, :month or :year"),
+            metrics: str | None = Query(None, description="sum, avg, min or max of a number: sum:price,avg:price"),
+            sort: str | None = None,
+            size: int = Query(stats.DEFAULT_GROUPS, ge=1, le=stats.MAX_GROUPS),
+            search: str | None = None,
+            deleted: bool = False,
+        ):
+            user, role, err = self._check_auth(request, "list", model_schema)
+            if err:
+                return err
+            self._metrics.record("READ", tag)
+            return stats.answer(self._access, model_schema, user, role, dict(request.query_params))
 
     def _add_import_routes(self, table, tag, model_schema) -> None:
         bp, operations = self._base_path, self._operations

@@ -300,6 +300,7 @@ async def checkout(request: Request):
 | `ops.create(Model, data, user=, set=)` | the new record |
 | `ops.update(Model, id, data, user=, set=)` | the updated record |
 | `ops.delete(Model, id, user=)` / `ops.restore(Model, id, user=)` | nothing |
+| `ops.stats(Model, user=, group_by=, metrics=, filters=, search=, sort=, size=)` | counts, sums and averages ([Figures](features.md#figures)) |
 | `ops.history(Model, id, user=)` | the audit entries |
 | `ops.check_create(Model, data, user=)`, `ops.check_update(Model, id, data, user=)` | the same refusals as the write, and nothing is written |
 

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Any
 
+from flashapi.core import stats as figures
 from flashapi.core.access import Access
 from flashapi.core.constraints import broken
 from flashapi.core.effects import record_write
@@ -86,6 +87,21 @@ class FlashOperations:
         )
         page_items, total = ([], 0) if scope is None else fetch(self._access.storages[schema.plural], schema, query)
         return Page([Record(i, schema) for i in page_items], total, page, size)
+
+    def stats(self, entity, *, user=None, group_by: str | None = None, metrics: list[str] | None = None,
+              filters: dict | None = None, search: str | None = None, sort: str | None = None,
+              size: int = figures.DEFAULT_GROUPS, deleted: bool = False) -> dict:
+        """How many records match, and their figures: metrics=["sum:total"], group_by="status" or "created_at:month"."""
+        schema, role = self._resolve(entity, user)
+        scope = self._access.scope(user, role, schema)
+        params = {k: str(v) for k, v in (filters or {}).items()}
+        plan = figures.plan(schema, {
+            **params, "search": search, "groupBy": group_by, "metrics": ",".join(metrics or ()), "sort": sort,
+            "size": size, "deleted": deleted,
+        }, scope=scope)
+        if scope is None:
+            return {"data": [], "meta": {"total": 0, "truncated": False}}
+        return figures.stats(self._access.storages[schema.plural], schema, plan)
 
     def history(self, entity, id, *, user=None) -> list[dict]:
         schema, role = self._resolve(entity, user)

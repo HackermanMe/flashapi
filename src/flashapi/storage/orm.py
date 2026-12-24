@@ -5,6 +5,7 @@ from typing import Any
 
 from flashapi.core.listing import beyond_reach
 from flashapi.core.schema import FieldType
+from flashapi.core.stats import UNITS, label
 from flashapi.features.filtering import Untranslatable, typed, typed_scope
 from flashapi.storage.base import Storage
 
@@ -128,21 +129,30 @@ class DjangoORMStorage(Storage):
             return ~Q(**{f.field: value}) & Q(**{f"{f.field}__isnull": False})
         return Q(**{f.field if f.op == "eq" else f"{f.field}__{f.op}": value})
 
-    def query(self, table: str, query) -> tuple[list[dict[str, Any]], int] | None:
-        from django.db.models import F, Q
+    def _matching(self, query):
+        """The records of a query, in no order. Raises Untranslatable."""
+        from django.db.models import Q
 
         rows = self._model.objects.all()
+        for f in query.filters:
+            rows = rows.filter(self._condition(f))
+        for name, value in query.scope.items():
+            rows = rows.filter(**{name: typed_scope(self._kind(name), value)})
+        if query.search:
+            found = Q(pk__in=[])
+            for name in query.search_fields:
+                if self._kind(name) == FieldType.STRING:
+                    found |= Q(**{f"{name}__icontains": self._text(query.search)})
+            rows = rows.filter(found)
+        if self._has_deleted_at:
+            rows = rows.filter(**{f"{SOFT_DELETE_FIELD}__isnull": not query.only_deleted})
+        return rows
+
+    def query(self, table: str, query) -> tuple[list[dict[str, Any]], int] | None:
+        from django.db.models import F
+
         try:
-            for f in query.filters:
-                rows = rows.filter(self._condition(f))
-            for name, value in query.scope.items():
-                rows = rows.filter(**{name: typed_scope(self._kind(name), value)})
-            if query.search:
-                found = Q(pk__in=[])
-                for name in query.search_fields:
-                    if self._kind(name) == FieldType.STRING:
-                        found |= Q(**{f"{name}__icontains": self._text(query.search)})
-                rows = rows.filter(found)
+            rows = self._matching(query)
             order = ["pk"]
             if query.sort:
                 name, descending = query.sort
@@ -151,8 +161,6 @@ class DjangoORMStorage(Storage):
                 order = [F(name).desc(nulls_last=True) if descending else F(name).asc(nulls_last=True), "pk"]
         except Untranslatable:
             return None
-        if self._has_deleted_at:
-            rows = rows.filter(**{f"{SOFT_DELETE_FIELD}__isnull": not query.only_deleted})
 
         total = rows.count()
         if beyond_reach(query):
@@ -161,6 +169,36 @@ class DjangoORMStorage(Storage):
         if query.limit is not None:
             rows = rows[query.offset:query.offset + query.limit]
         return [self._to_dict(obj) for obj in rows], total
+
+    def stats(self, table: str, plan) -> list[tuple] | None:
+        from django.db.models import Avg, Count, F, Max, Min, Sum
+        from django.db.models.functions import Extract
+
+        try:
+            rows = self._matching(plan.query).order_by()
+        except Untranslatable:
+            return None
+        functions = {"sum": Sum, "avg": Avg, "min": Min, "max": Max}
+        # names of ours: the ones of the model are taken
+        figures = {"flash_count": Count("pk"), **{
+            f"flash_{i}": functions[f](name) for i, (f, name) in enumerate(plan.metrics)
+        }}
+        if not plan.group:
+            found = rows.aggregate(**figures)
+            return [(None, *(found[name] for name in figures))]
+        if plan.unit:
+            units = list(UNITS)[:list(UNITS).index(plan.unit) + 1]
+            groups = {f"flash_{unit}": Extract(plan.group, unit) for unit in units}
+        else:
+            groups = {"flash_group": F(plan.group)}
+        keys = list(groups) if plan.order == 0 else [list(figures)[plan.order - 1]]
+        order = [F(k).desc(nulls_last=True) if plan.descending else F(k).asc(nulls_last=True) for k in keys]
+        order += [F(name).asc(nulls_last=True) for name in groups if name not in keys]
+        rows = rows.annotate(**groups).values(*groups).annotate(**figures).order_by(*order)[:plan.limit + 1]
+        return [(
+            label([row[name] for name in groups]) if plan.unit else self._serialize_value(row["flash_group"]),
+            *(row[name] for name in figures),
+        ) for row in rows]
 
     def update(self, table: str, item_id: int | str, data: dict[str, Any], *, lookup_field: str = "id") -> dict[str, Any] | None:
         instance = self._get_instance(item_id, lookup_field)

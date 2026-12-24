@@ -25,6 +25,7 @@ from html import escape
 from typing import Any, NamedTuple
 from urllib.parse import parse_qs
 
+from flashapi.core import stats
 from flashapi.core.access import same_origin
 from flashapi.core.constraints import broken
 from flashapi.core.listing import available_fields
@@ -358,6 +359,24 @@ class McpServer:
                 f"list_{many}", "list", self._list, f"Find {many.replace('_', ' ')}: filter, search, sort, page.",
                 properties, readOnlyHint=True,
             ))
+            if schema.has_stats:
+                figures = [f"{f}:{name}" for name in stats.measurable(schema) for f in stats.FUNCTIONS]
+                tools.append(tool(
+                    f"stats_{many}", "list", self._stats,
+                    f"Count {many.replace('_', ' ')}, add up or average their numbers, per group. "
+                    "Use it instead of reading every page.",
+                    {
+                        "group_by": {"type": "string", "description": "One of " + ", ".join(stats.groupable(schema))
+                                     + ". A date can be cut: date:day, date:month or date:year"},
+                        **({"metrics": {"type": "array", "items": {"type": "string", "enum": figures},
+                                        "description": "Besides the count, which is always given"}} if figures else {}),
+                        **{k: v for k, v in properties.items() if k in ("filters", "search", "deleted")},
+                        "sort": {"type": "string", "description": "count, group or a metric, then ,asc or ,desc"},
+                        "size": {"type": "integer", "minimum": 1, "maximum": stats.MAX_GROUPS,
+                                 "default": stats.DEFAULT_GROUPS},
+                    },
+                    readOnlyHint=True,
+                ))
         if "read" in offered:
             tools.append(tool(
                 f"get_{one}", "read", self._get, f"Read one {label} by its {schema.lookup_field}.",
@@ -397,10 +416,16 @@ class McpServer:
                 ))
         return tools
 
+    def _stats(self, schema, user, args: dict) -> dict:
+        return self._operations.stats(
+            schema.plural, user=user, group_by=args.get("group_by"), metrics=[str(m) for m in args.get("metrics") or ()],
+            filters=_filters(args), search=args.get("search"), sort=args.get("sort"),
+            size=args.get("size") or stats.DEFAULT_GROUPS, deleted=args.get("deleted") is True,
+        )
+
     def _list(self, schema, user, args: dict) -> dict:
-        filters = args.get("filters") or {}
+        filters = _filters(args)
         page, size = args.get("page") or 0, args.get("size") or DEFAULT_SIZE
-        filters = {k: ",".join(map(_text, v)) if isinstance(v, list) else _text(v) for k, v in filters.items()}
         found = self._operations.list(
             schema.plural, user=user, page=page, size=size, filters=filters,
             sort=args.get("sort"), search=args.get("search"), deleted=args.get("deleted") is True,
@@ -523,6 +548,13 @@ def _rpc_error(message_id, code: int, message: str) -> dict:
 
 def _text(value: Any) -> str:
     return str(value).lower() if isinstance(value, bool) else str(value)
+
+
+def _filters(args: dict) -> dict[str, str]:
+    return {
+        name: ",".join(map(_text, value)) if isinstance(value, list) else _text(value)
+        for name, value in (args.get("filters") or {}).items()
+    }
 
 
 def _id(args: dict):
