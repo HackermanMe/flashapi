@@ -123,18 +123,18 @@ When `soft_delete=False` (default):
 
 ### audit
 
-Controls whether CRUD operations are recorded in the audit trail. Default: `False`.
+Controls whether CRUD operations are recorded in the audit trail. Default: `True`.
 
 ```python
-Model(Invoice, audit=True)     # Full audit trail (opt-in)
-Model(TempData, audit=False)   # No history endpoint, no audit log (default)
+Model(Invoice)                 # Full audit trail (default)
+Model(TempData, audit=False)   # No history endpoint, no audit log
 ```
 
-When `audit=True`:
+When `audit=True` (default):
 - `/{id}/history` endpoint generated
 - All create/update/delete operations are logged
 
-When `audit=False` (default):
+When `audit=False`:
 - No `/{id}/history` endpoint generated
 - Operations are not logged
 
@@ -353,8 +353,8 @@ Features are controlled at two levels:
 from flashapi import Model
 
 FlashAPI(models=[
-    Model(Product, soft_delete=True, audit=True),        # Explicitly opt-in
-    Model(LogEntry, soft_delete=False, audit=False),     # Default behavior
+    Model(Product, soft_delete=True),                    # Audited, like every model
+    Model(LogEntry, audit=False),                        # Not audited
     Model(Article, lookup_field="slug"),                  # URL by slug
     Model(Order, access="authenticated", scope="owner", owner_field="user_id"),
 ])
@@ -363,7 +363,7 @@ FlashAPI(models=[
 | Option | Default | Effect when enabled |
 |--------|---------|---------------------|
 | `soft_delete` | `False` | DELETE marks as deleted (restorable) instead of permanent removal |
-| `audit` | `False` | `/history` endpoint generated, mutations logged |
+| `audit` | `True` | `/history` endpoint generated, mutations logged |
 | `lookup_field` | `"id"` | URLs use the specified field instead of PK |
 | `access` | `None` (public) | Requires authentication and checks role |
 | `scope` | `None` | Filters data by tenant/owner |

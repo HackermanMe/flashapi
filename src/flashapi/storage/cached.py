@@ -1,12 +1,13 @@
 """Read cache in front of a storage.
 
-Only the two methods of the GET routes are cached; get and list_all stay fresh so that writes
-and permission checks never decide on old data. The cache holds records as stored: the access
-rules are applied to them on every request.
+Only the methods of the GET routes are cached; get and query stay fresh so that writes
+and permission checks never decide on old data. The cache holds records as stored: hidden fields are
+removed on every request.
 """
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 
 from flashapi.features.cache import CacheLayer, get_cache
@@ -29,11 +30,11 @@ class CachedStorage:
             lambda: self._storage.get(table, item_id, lookup_field=lookup_field),
         )
 
-    def cached_list_all(self, table, *, only_deleted=False):
-        return self._read(
-            table, f"list:{only_deleted}",
-            lambda: self._storage.list_all(table, only_deleted=only_deleted),
-        )
+    def cached_query(self, table, query, load):
+        """load() gives (items, total). The scope of the caller is part of the query, so of the key."""
+        key = hashlib.sha256(query.key().encode()).hexdigest()
+        answer = self._read(table, f"query:{key}", lambda: dict(zip(("items", "total"), load())))
+        return [dict(item) for item in answer["items"]], answer["total"]
 
     def create(self, table, data):
         return self._write(table, self._storage.create(table, data))

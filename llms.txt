@@ -1,0 +1,46 @@
+# FlashAPI for Python
+
+> Generates a REST API, and an MCP server for AI agents, from Pydantic, dataclass, SQLAlchemy or Django models, on FastAPI, Flask or Django. Package: python-flashapi. Import: flashapi. Python 3.10 or later.
+
+Shortest working program:
+
+```python
+from pydantic import BaseModel
+from flashapi import Model
+from flashapi.fastapi import FlashAPI
+
+class Product(BaseModel):
+    name: str
+    price: float
+
+flash = FlashAPI([Model(Product, soft_delete=True)])
+app = flash.app
+```
+
+Facts that are easy to get wrong:
+
+- Flask: `from flashapi.flask import register_models`, then `register_models(app, [Model], engine=db.engine)`. Django: `from flashapi.django import generate_urls`, then `path("api/", include(generate_urls([Model])))`; its URLs end with a slash.
+- SQLAlchemy models need `engine=`. Pydantic models and dataclasses are stored in SQLite (`database="flashapi.db"`) and get an `id` by themselves: do not declare one.
+- Filters use a dot: `?price.gte=10&name.contains=desk`. Operators: eq, neq, gt, gte, lt, lte, contains, startswith, endswith, in, isnull. An unknown field is a 400.
+- `?sort=price,desc`, `?search=text`, `?page=0&size=20` (pages start at 0, size is 100 at most), `?fields=id,name`, `?expand=author`.
+- Lists answer `{"data": [...], "meta": {"page", "size", "totalElements", "totalPages"}}`, a record `{"data": {...}}`, an error is `application/problem+json` with a stable `code`.
+- Without `auth_backend=` everything is public. Access is set per model: `Model(Order, access="authenticated", scope="owner", owner_field="user_id")`.
+- In your own code, write with `flash.operations.create("products", {...}, user=user)`, not with the ORM: audit, webhooks, events and access rules come with it.
+- To run code around writes, use hooks, not a new route: `hooks = Hooks()`, `@hooks.before("create", Product)` on `def f(change)` (change `change.data`, or raise `FlashAPIError`), `@hooks.after(...)`, then `hooks=hooks`.
+- For AI agents: `mcp=MCP(secret=...)` serves `POST /api/mcp`. Deletes wait for a person.
+
+## Docs
+
+- [Integration](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/integration.md): new and existing projects, all options
+- [Features](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/features.md): routes, filters, bulk, export, audit, webhooks, WebSocket, cache, idempotency
+- [Authentication](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/authentication.md): AuthBackend, access, tenants and owners
+- [Custom logic](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/custom-logic.md): hooks, your own routes with the rules of a model, FlashOperations
+- [AI agents](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/mcp.md): MCP server, dry run, approvals
+- [Errors](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/errors.md): every code
+
+## Optional
+
+- [Relations](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/relations.md)
+- [Import](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/import.md)
+- [Customization](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/customization.md)
+- [Examples](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/examples.md)

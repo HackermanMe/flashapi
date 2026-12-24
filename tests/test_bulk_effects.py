@@ -47,7 +47,7 @@ def test_bulk_writes_are_audited_and_announced(framework, tmp_path, monkeypatch)
     send("DELETE", "/api/parcels/bulk", [1, 999])
 
     history = read("/api/parcels/1/history")
-    assert [entry["action"] for entry in history] == ["CREATE", "UPDATE", "DELETE"]
+    assert [entry["action"] for entry in history] == ["DELETE", "UPDATE", "CREATE"]
     assert history[1]["changes"]["name"] == {"from": "a", "to": "b"}
     assert hooks == ["CREATE", "UPDATE", "DELETE"]
     assert len(events) == 3

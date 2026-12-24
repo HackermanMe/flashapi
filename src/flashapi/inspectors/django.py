@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from django.conf import settings
+
 from flashapi.core.pluralize import pluralize
 from flashapi.core.schema import FieldSchema, FieldType, ModelSchema, RelationSchema
 from flashapi.inspectors.base import Inspector
@@ -45,9 +47,12 @@ class DjangoInspector(Inspector):
             field_type_name = type(f).__name__
             field_type = DJANGO_TYPE_MAP.get(field_type_name, FieldType.STRING)
 
-            constraints = {}
+            constraints = {"zoned": True} if f.get_internal_type() == "DateTimeField" and settings.USE_TZ else {}
             if hasattr(f, "max_length") and f.max_length:
                 constraints["max_length"] = f.max_length
+            if getattr(f, "choices", None):
+                values = [value for value, _ in f.flatchoices if value is not None]
+                constraints = {"enum": [*values, ""] if getattr(f, "blank", False) and "" not in values else values}
 
             relation = None
             is_fk = hasattr(f, "related_model") and f.related_model

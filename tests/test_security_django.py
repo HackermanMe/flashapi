@@ -169,7 +169,7 @@ def test_bulk_writes_are_audited(api):
     client.put("/api/notes/bulk/", body, content_type="application/json", headers=A)
     client.delete("/api/notes/bulk/", [note], content_type="application/json", headers=A)
     history = client.get(f"/api/notes/{note}/history/", headers=A).json()["data"]
-    assert [entry["action"] for entry in history][-2:] == ["UPDATE", "DELETE"]
+    assert [entry["action"] for entry in history][:2] == ["DELETE", "UPDATE"]
 
 
 def test_reads_are_cached_until_a_write(api):
@@ -239,7 +239,7 @@ def test_operations_write_with_the_traces_of_a_route(api):
     assert ops.find(Note, note["id"], user="bob@globex") is None
     ops.update(Note, note["id"], {"text": "changed"}, user="ann@acme")
     history = ops.history(Note, note["id"], user="ann@acme")
-    assert [entry["action"] for entry in history][-2:] == ["CREATE", "UPDATE"]
+    assert [entry["action"] for entry in history][:2] == ["UPDATE", "CREATE"]
     with pytest.raises(FlashAPIError) as refused:
         ops.delete(Note, note["id"], user="bob@globex")
     assert refused.value.code == "NOT_FOUND"
@@ -371,3 +371,11 @@ def test_generated_routes_refuse_with_problem_documents(api):
     assert client.post("/api/notes/999/restore/", headers=A).json()["code"] == "NOT_FOUND"
     unknown = client.post("/api/parts/", {"name": "x"}, content_type="application/json", headers=B)
     assert unknown.status_code == 201  # another tenant creates in its own tenant
+
+
+def test_an_export_keeps_the_filters_of_the_list(api):
+    client, _ = api
+    for label in ("beta", "alpha", "other"):
+        Invoice.objects.create(label=label)
+    lines = client.get("/api/invoices/export/?format=csv&label.contains=a&sort=label,desc&fields=label", headers=BEA).content.decode("utf-8-sig").split()
+    assert lines == ["label", "beta", "alpha"]

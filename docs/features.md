@@ -7,6 +7,7 @@
 ## Table of Contents
 
 - [API Root](#api-root)
+- [Description for Interfaces](#description-for-interfaces)
 - [Automatic CRUD](#automatic-crud)
 - [Pagination](#pagination)
 - [Filtering](#filtering)
@@ -15,12 +16,15 @@
 - [Soft Delete & Restore](#soft-delete--restore)
 - [Bulk Operations](#bulk-operations)
 - [Export](#export)
+- [Figures](#figures)
 - [Import](import.md)
 - [Audit Trail](#audit-trail)
 - [Webhooks](#webhooks)
 - [Rate Limiting](#rate-limiting)
 - [Dashboard](#dashboard)
+- [Real-Time Events](#real-time-events)
 - [Field Visibility](#field-visibility)
+- [Limits on Values](#limits-on-values)
 - [Relation Type Inference](#relation-type-inference)
 - [Combining Parameters](#combining-parameters)
 - [Interactive Documentation](#interactive-documentation)
@@ -57,6 +61,30 @@ This gives a discoverable entry point - any client can `GET /api/` and know what
 
 ---
 
+## Description for Interfaces
+
+`GET /api/describe` tells an interface what its user may do. `@flashapi/client` builds its tables, forms and admin panel from it.
+
+```json
+{
+  "data": [{
+    "path": "products",
+    "name": "Product",
+    "key": "id",
+    "operations": ["list", "read", "create", "update", "delete", "restore", "history", "export", "stats", "import", "bulk", "realtime"],
+    "fields": [
+      { "name": "name", "type": "string", "maxLength": 80, "read": true, "create": true, "update": true, "required": true },
+      { "name": "category_id", "type": "integer", "read": true, "create": true, "update": true, "required": false,
+        "relation": { "path": "categories", "key": "id" } }
+    ]
+  }]
+}
+```
+
+It follows the same access rules as the routes: a model, an operation or a relation the user cannot use is not listed. Hidden fields never are. A date with `zoned: true` is a moment in time: send it with its zone (`2026-01-05T10:00:00Z`). Switch it off with `describe=False`.
+
+---
+
 ## Automatic CRUD
 
 Every model you register gets endpoints automatically under `/api/`:
@@ -72,6 +100,7 @@ Every model you register gets endpoints automatically under `/api/`:
 | `POST` | `/api/{entities}/{id}/restore` | Restore a soft-deleted item | 204 / 404 | `soft_delete=True` |
 | `POST` | `/api/{entities}/bulk` | Bulk create | 201 | Always |
 | `GET` | `/api/{entities}/export` | Export data | 200 | Always |
+| `GET` | `/api/{entities}/stats` | Counts, sums and averages per group | 200 | Unless `stats=False` |
 | `GET` | `/api/{entities}/{id}/history` | Audit trail | 200 | `audit=True` |
 
 The base path (`/api`) is configurable:
@@ -185,14 +214,34 @@ Response metadata:
 
 ## Filtering
 
-Filter by exact field value:
+Filter by exact field value, or with an operator after a dot:
 
 ```
 GET /api/products?category_id=3
-GET /api/orders?status=pending&customer_id=5
+GET /api/products?price.gte=100&price.lt=500
+GET /api/orders?status.in=pending,paid&note.isnull=true
 ```
 
-Multiple filters = AND logic.
+| Operator | Keeps the records whose field |
+|----------|-------------------------------|
+| `eq` (default), `neq` | is, is not this value |
+| `gt`, `gte`, `lt`, `lte` | is greater, at least, less, at most |
+| `contains`, `startswith`, `endswith` | contains, starts, ends with this text, in any case |
+| `in` | is one of these values, separated by commas |
+| `isnull` | is empty (`true`) or not (`false`) |
+
+Several filters are combined with AND. An empty field only matches `isnull=true`.
+
+Filters, search, sort and pages are done by the database. When it cannot apply them with the same
+meaning (`contains` on a number, for example), the records are read and compared in Python: same rules,
+slower.
+
+**A name that does not exist is refused.** `?pric.gte=100` answers 400 `UNKNOWN_FILTER` and lists the
+fields available, instead of returning every product. A value the field can never hold (`price=abc`) is
+refused too, with `INVALID_NUMBER`, `INVALID_DATE`, `INVALID_TIME`, `INVALID_DATE_TIME` or `INVALID_VALUE`. If your requests carry other parameters (a token
+your auth backend reads, for example), turn it off with `strict_filters=False` in `FlashAPI(...)`,
+`register_models(...)` or `generate_urls(...)`: unknown names are then ignored and such a value
+matches nothing.
 
 ---
 
@@ -206,6 +255,8 @@ GET /api/products?sort=price,desc
 GET /api/products?sort=name        ← defaults to ascending
 ```
 
+Records without a value come last in both directions. An unknown field answers 400 `UNSUPPORTED_SORT`.
+
 ---
 
 ## Full-Text Search
@@ -216,7 +267,7 @@ Search across all text fields:
 GET /api/products?search=laptop
 ```
 
-Case-insensitive partial match across all string/text fields.
+Case-insensitive partial match on the visible string and text fields. Numbers and dates are not searched: filter on them.
 
 ---
 
@@ -341,6 +392,19 @@ Response (201):
 }
 ```
 
+`PUT /api/products/bulk` takes records with their `id`, `DELETE /api/products/bulk` a list of ids. Each item is written alone: a refused one does not stop the others, and `errors` says which ones and why. `index` is the position in what was sent:
+
+```json
+{
+  "data": [{"id": 1, "name": "A", "price": 10}],
+  "meta": {"total": 2, "succeeded": 1, "failed": 1},
+  "errors": [
+    {"index": 1, "code": "DUPLICATE_VALUE", "message": "This value already exists",
+     "details": [{"field": "name", "message": "This value already exists"}]}
+  ]
+}
+```
+
 ---
 
 ## Export
@@ -353,33 +417,76 @@ GET /api/products/export?format=xlsx
 GET /api/products/export?format=pdf
 ```
 
-### Sélectionner les champs
+The filters, the search and the sort of the list apply to the export too:
 
-Le paramètre `fields` permet de choisir quels champs exporter (séparés par des virgules) :
+```
+GET /api/products/export?format=csv&price.gte=100&sort=name,asc
+```
+
+### Choosing the columns
+
+`fields` picks the columns, in the order given:
 
 ```
 GET /api/enseignants/export?format=xlsx&fields=nom,prenom,email,telephone
 ```
 
-Si `fields` est omis, tous les champs exportables sont inclus. Si aucun des champs demandés n'est valide, une erreur 400 est retournée avec la liste des champs disponibles.
+Without `fields`, every exportable field is there, in the order of the model. Names that cannot be exported are ignored, and when none is left the answer is a 400 with the available ones.
 
 ### Formats
 
-| Format | Content-Type | Dépendance | Notes |
+| Format | Content-Type | Needs | Notes |
 |--------|-------------|------------|-------|
-| `csv` | `text/csv` | Aucune | UTF-8 BOM + séparateur `;` (compatible Excel) |
-| `xlsx` | `application/vnd.openxmlformats...` | `pip install openpyxl` | Auto-width, header stylé, filtre auto |
-| `pdf` | `application/pdf` | `pip install reportlab` | Paysage, tableau paginé, lignes alternées |
+| `csv` | `text/csv` | Nothing | UTF-8 with a mark for Excel, separated by `;`. JSON fields are JSON |
+| `xlsx` | `application/vnd.openxmlformats...` | `pip install openpyxl` | Numbers, booleans and dates are typed, so that they sort and filter. Dates with a time zone are in UTC. A text is cut at 32,767 characters, the limit of a cell |
+| `pdf` | `application/pdf` | `pip install reportlab` | Landscape, long texts wrap, pages are numbered. The standard PDF fonts only cover Western European characters: use XLSX for other scripts |
 
 Returns binary file with `Content-Disposition: attachment` header.
 
-Si la dépendance n'est pas installée, FlashAPI retourne une **400** avec le message d'installation (pas une 500).
+Without the dependency, the answer is a **400** `FORMAT_UNAVAILABLE` that says what to install.
+
+---
+
+## Figures
+
+How many records match, and what their numbers add up to, for a dashboard or a report. The groups are made by the database:
+
+```
+GET /api/orders/stats?groupBy=status&metrics=sum:total,avg:total
+```
+
+```json
+{
+  "data": [
+    { "group": "paid", "count": 12, "sum": { "total": 340.5 }, "avg": { "total": 28.375 } },
+    { "group": "late", "count": 3, "sum": { "total": 90 }, "avg": { "total": 30 } }
+  ],
+  "meta": { "total": 15, "truncated": false }
+}
+```
+
+| Parameter | Value |
+|-----------|-------|
+| `groupBy` | A field. A date is cut with `:day` (the default), `:month` or `:year`: `groupBy=created_at:month` gives `"2026-12"`. Without it, one row covers everything and has no `group` |
+| `metrics` | `sum:`, `avg:`, `min:` or `max:` and a number of the model, separated by commas. `count` is always given |
+| `sort` | `count`, `group` or one of the metrics, then `,asc` or `,desc` |
+| `size` | The most groups to give: 100 by default, 1000 at most. `meta.truncated` says that there are more |
+
+The filters, the search and `deleted=true` of the list apply. Without `sort`, the largest groups come first. Dates come in the order of time, and when there are more than `size`, the most recent ones are kept.
+
+A `sum`, `avg`, `min` or `max` of nothing is `null`. Records without a value for the group make a group of their own, `null`, which comes last. Periods without any record are not in the answer.
+
+Whoever may list may ask, inside the same tenant and owner. Hidden and write-only fields are refused. Dates with a time zone are cut in the time zone of the database session (SQLAlchemy) or of `TIME_ZONE` (Django).
+
+`Model(Order, stats=False)` removes the route, for example when you have your own at that address. In your code: `ops.stats("Order", group_by="status", metrics=["sum:total"], user=user)`.
 
 ---
 
 ## Audit Trail
 
-Every create, update, and delete is logged. View the history of any entity:
+Every create, update, and delete is logged in the table `flash_audit_log` of your own database (the
+SQLite file with Pydantic models and dataclasses, your engine with SQLAlchemy, your default database with
+Django). FlashAPI creates the table at the first use. View the history of any entity, the latest change first:
 
 ```
 GET /api/products/1/history
@@ -390,20 +497,22 @@ Response:
 {
   "data": [
     {
-      "action": "CREATE",
-      "entityType": "Product",
-      "entityId": "1",
-      "timestamp": "2026-07-21T10:00:00+00:00",
-      "performedBy": "",
-      "changes": null
-    },
-    {
       "action": "UPDATE",
       "entityType": "Product",
       "entityId": "1",
       "timestamp": "2026-07-21T11:00:00+00:00",
-      "performedBy": "",
+      "performedBy": "ann",
+      "via": "mcp: my-agent/1.0",
       "changes": {"price": {"from": 999.99, "to": 899.99}}
+    },
+    {
+      "action": "CREATE",
+      "entityType": "Product",
+      "entityId": "1",
+      "timestamp": "2026-07-21T10:00:00+00:00",
+      "performedBy": "ann",
+      "via": "",
+      "changes": null
     }
   ]
 }
@@ -411,15 +520,24 @@ Response:
 
 ### Configuration
 
-Audit is **opt-in** (disabled by default). Enable it per-entity:
+Audit is **on by default**. Turn it off for a model with `Model(..., audit=False)`, or for the whole API
+with `audit=False` in `FlashAPI(...)`, `register_models(...)` or `generate_urls(...)`: the table is then not created.
+
+- `via` tells who made the write apart from the user: empty for a plain request, `mcp: <client>` for an [AI agent](mcp.md).
+- The entry is written right after the record, in its own transaction. If the server stops between the two,
+  the write stays and its entry is missing. When the table cannot be created, writes fail and change nothing.
+- If your database user may not create tables, create it yourself: `id`, `action`, `entity_type`, `entity_id`,
+  `timestamp`, `performed_by`, `via`, `changes` (all text, `id` generated).
+- The table is not one of your models: with Alembic, leave `flash_audit_log` out of `--autogenerate`
+  (`include_object`), otherwise it proposes to drop it.
 
 **FastAPI:**
 ```python
 from flashapi import Model
 
 FlashAPI(models=[
-    Product,                          # no audit (default)
-    Model(Invoice, audit=True),       # full audit trail
+    Invoice,                          # audited (default)
+    Model(Session, audit=False),      # no history, nothing logged
 ])
 ```
 
@@ -429,8 +547,8 @@ from flashapi import Model
 from flashapi.flask import register_models
 
 register_models(app, models=[
-    Product,                          # no audit (default)
-    Model(Invoice, audit=True),       # full audit trail
+    Invoice,                          # audited (default)
+    Model(Session, audit=False),      # no history, nothing logged
 ], engine=db.engine)
 ```
 
@@ -441,8 +559,8 @@ from flashapi.django import generate_urls
 
 urlpatterns = [
     path("api/", include(generate_urls(models=[
-        Product,                          # no audit (default)
-        Model(Invoice, audit=True),       # full audit trail
+        Invoice,                          # audited (default)
+        Model(Session, audit=False),      # no history, nothing logged
     ]))),
 ]
 ```
@@ -501,6 +619,15 @@ urlpatterns = [
 |--------|---------|
 | `X-FlashAPI-Event` | `CREATE`, `UPDATE`, `DELETE` |
 | `X-FlashAPI-Entity` | `Product` |
+| `X-FlashAPI-Signature` | `sha256=` and the HMAC-SHA256 of the body, when `webhook_secret` is set |
+
+Pass `webhook_secret="..."` next to `webhook_urls`, and check the signature before you trust a request:
+
+```python
+expected = "sha256=" + hmac.new(secret.encode(), request_body, hashlib.sha256).hexdigest()
+if not hmac.compare_digest(expected, signature_header):
+    ...  # refuse it
+```
 
 ### Behavior
 
@@ -600,6 +727,36 @@ A live HTML dashboard + JSON metrics endpoint. Auto-enabled for all frameworks.
 
 ---
 
+## Real-Time Events
+
+With FastAPI and Flask, a client that connects to `/api/ws` hears about every write. It says what it wants to hear:
+
+```json
+{"action": "subscribe", "topic": "/topic/products"}
+```
+
+| Topic | Events |
+|-------|--------|
+| `/topic/entities` | All of them |
+| `/topic/{path}` | One model, by the path of its routes (`/topic/products`) |
+| `/topic/{model}` | The same, by the name of the class in lowercase (`/topic/product`) |
+
+```json
+{
+  "type": "ENTITY_UPDATED",
+  "entity": "Product",
+  "path": "products",
+  "data": { "id": 1, "name": "Laptop", "price": 999.99 },
+  "timestamp": "2026-07-14T15:30:00Z"
+}
+```
+
+`type` is `ENTITY_CREATED`, `ENTITY_UPDATED`, `ENTITY_DELETED` or `ENTITY_RESTORED`. An event only goes to the connections allowed to read the record.
+
+A browser cannot send an `Authorization` header when it opens a WebSocket, so a token in the address (`/api/ws?token=...`) is read as a Bearer token. Addresses end up in access logs: keep these tokens short-lived.
+
+---
+
 ## Field Visibility
 
 Control which fields appear in responses, inputs, and exports:
@@ -647,6 +804,28 @@ class User:
 | `export_exclude=True` | Yes | Yes | No |
 | `auto="uuid"` | Yes | No (auto-generated) | Yes |
 | `auto="datetime"` | Yes | No (auto-generated) | Yes |
+
+---
+
+## Limits on Values
+
+The limits a model declares are checked on create, update, import and on the tools of AI agents:
+
+```python
+class Product(BaseModel):
+    id: int
+    name: str = Field(max_length=80)
+    price: float = Field(ge=0)
+    status: Literal["draft", "published"] = "draft"
+```
+
+| Source | Limits read |
+|--------|-------------|
+| Pydantic | `min_length`, `max_length`, `ge`, `gt`, `le`, `lt`, `pattern`, `Literal`, `Enum` |
+| SQLAlchemy | length of `String`, values of `Enum` |
+| Django | `max_length`, `choices` |
+
+A broken limit is a `400 VALIDATION_FAILED` that names the field, and the limits appear in the OpenAPI document. The validators you write yourself (`@field_validator`, `clean()`) are not run: put such rules in a [custom route](custom-logic.md) that writes through `FlashOperations`.
 
 ---
 

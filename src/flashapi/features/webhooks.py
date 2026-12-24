@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import threading
 import time
 from datetime import datetime, timezone
@@ -17,10 +19,12 @@ class WebhookDispatcher:
         *,
         retry_count: int = 3,
         timeout: int = 10,
+        secret: str | None = None,
     ) -> None:
         self._urls = urls
         self._retry_count = retry_count
         self._timeout = timeout
+        self._secret = secret  # signs the requests, None to send them unsigned
         self.sent = 0
         self.failed = 0
         self.retries = 0
@@ -64,6 +68,9 @@ class WebhookDispatcher:
             return
 
         data_bytes = json.dumps(payload).encode("utf-8")
+        if self._secret:
+            signature = hmac.new(self._secret.encode("utf-8"), data_bytes, hashlib.sha256).hexdigest()
+            headers = {**headers, "X-FlashAPI-Signature": f"sha256={signature}"}
 
         for attempt in range(self._retry_count + 1):
             try:

@@ -111,7 +111,7 @@ def test_the_method_writes_as_the_caller(shop):
     send, ops = shop
     send("post", "/orders/1/ship", STAFF)
     assert ops.find(Order, 1)["status"] == "SHIPPED"
-    assert ops.history(Order, 1)[-1]["performedBy"] == "stf@acme"
+    assert ops.history(Order, 1)[0]["performedBy"] == "stf@acme"
 
 
 def test_a_returned_record_hides_what_the_generated_routes_hide(shop):

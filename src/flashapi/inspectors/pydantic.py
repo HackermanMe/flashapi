@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Any, get_args, get_origin
+from enum import Enum
+from types import UnionType
+from typing import Annotated, Any, Union, get_args, get_origin
 from uuid import UUID
 
+from flashapi.core.constraints import choices
 from flashapi.core.pluralize import pluralize
 from flashapi.core.schema import FieldSchema, FieldType, ModelSchema
 from flashapi.inspectors.base import Inspector
@@ -25,6 +28,19 @@ TYPE_MAP: dict[type, FieldType] = {
 }
 
 
+def resolve_type(annotation: Any) -> FieldType:
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        return resolve_type(get_args(annotation)[0])
+    if origin in (Union, UnionType):
+        options = [a for a in get_args(annotation) if a is not type(None)]
+        return resolve_type(options[0])
+    values = choices(annotation)
+    if values:
+        return TYPE_MAP.get(type(values[0]), FieldType.STRING)
+    return TYPE_MAP.get(origin or annotation, FieldType.STRING)
+
+
 class PydanticInspector(Inspector):
     def inspect(self, model_class: type, plural: str | None = None) -> ModelSchema:
         from pydantic import BaseModel
@@ -37,10 +53,12 @@ class PydanticInspector(Inspector):
         fields.append(FieldSchema(name="id", type=FieldType.INTEGER, required=False, primary_key=True, auto_generated=True))
 
         for name, field_info in model_class.model_fields.items():
-            field_type = self._resolve_type(field_info.annotation)
+            field_type = resolve_type(field_info.annotation)
             constraints = self._extract_constraints(field_info)
             required = field_info.is_required()
             default = field_info.default if not required else None
+            if isinstance(default, Enum):
+                default = default.value
             visibility = self._extract_visibility(field_info)
 
             fields.append(FieldSchema(
@@ -57,21 +75,6 @@ class PydanticInspector(Inspector):
 
         return ModelSchema(name=model_name, plural=plural_name, fields=fields)
 
-    def _resolve_type(self, annotation: Any) -> FieldType:
-        if annotation is None:
-            return FieldType.STRING
-
-        origin = get_origin(annotation)
-        if origin is not None:
-            args = get_args(annotation)
-            non_none = [a for a in args if a is not type(None)]
-            if non_none:
-                annotation = non_none[0]
-            else:
-                return FieldType.STRING
-
-        return TYPE_MAP.get(annotation, FieldType.STRING)
-
     def _extract_constraints(self, field_info: Any) -> dict:
         constraints = {}
         metadata = getattr(field_info, "metadata", [])
@@ -84,6 +87,15 @@ class PydanticInspector(Inspector):
                 constraints["min_value"] = m.ge
             if hasattr(m, "le"):
                 constraints["max_value"] = m.le
+            if hasattr(m, "gt"):
+                constraints["above"] = m.gt
+            if hasattr(m, "lt"):
+                constraints["below"] = m.lt
+            if getattr(m, "pattern", None):
+                constraints["pattern"] = getattr(m.pattern, "pattern", m.pattern)
+        values = choices(field_info.annotation)
+        if values:
+            constraints["enum"] = values
         return constraints
 
     def _extract_visibility(self, field_info: Any) -> dict:

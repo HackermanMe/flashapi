@@ -12,6 +12,8 @@
   - [Django](#custom-routes-django)
   - [Flask](#custom-routes-flask)
 - [What FlashAPI does NOT do](#what-flashapi-does-not-do)
+- [Hooks: your code around every write](#hooks-your-code-around-every-write)
+- [Writing from your own code: FlashOperations](#writing-from-your-own-code-flashoperations)
 - [Adding custom endpoints (Django)](#adding-custom-endpoints-django)
 - [Adding custom endpoints (FastAPI)](#adding-custom-endpoints-fastapi)
 - [Adding custom endpoints (Flask)](#adding-custom-endpoints-flask)
@@ -228,6 +230,49 @@ Available types for `body` and `params`: `str`, `int`, `float`, `bool`, `array`,
 
 ---
 
+## Hooks: your code around every write
+
+To compute a value, refuse a write or tell someone about it, you do not need a route of your own:
+
+```python
+from flashapi import FlashAPIError, Hooks
+
+hooks = Hooks()
+
+@hooks.before("create", Product)
+def slug(change):
+    change.data["slug"] = slugify(change.data["name"])
+
+@hooks.before("update", Order)
+def frozen(change):
+    if change.record["status"] == "SHIPPED":
+        raise FlashAPIError("VALIDATION_FAILED", "This order has left")
+
+@hooks.after("create", Order)
+def confirm(change):
+    send_mail(change.record["email"], "Thank you")
+
+FlashAPI([Product, Order], engine=engine, hooks=hooks)     # FastAPI
+register_models(app, [Product, Order], hooks=hooks)        # Flask
+generate_urls([Product, Order], hooks=hooks)               # Django
+```
+
+They run for every write: the generated routes, bulk requests, imports, AI agents and `FlashOperations`. The actions are `create`, `update` and `delete`. Without a model, a hook is for all of them.
+
+| `change.` | |
+|-----------|---|
+| `action`, `entity` | `"create"`, and the name of the model |
+| `user` | The caller, as your `AuthBackend` gives it. `None` in a job |
+| `data` | What will be written. A `before` hook may change it, any field included |
+| `record` | The record: as it is now in `before` (`None` for a create), as it was written in `after` |
+| `old` | In `after`, the record before the update |
+| `dry_run` | The caller only asks whether the write would be accepted |
+
+- **Before** runs ahead of the checks: a hook may fill a required field, and what it writes is checked too. On FastAPI, the required fields of the body are checked first. Raise `FlashAPIError` to refuse, with `details=[{"field": "email", "message": "..."}]` to point at a field.
+- **A `before` hook can run more than once for one write**: an import first checks every row, an agent may ask for a dry run. Do nothing in it that cannot be repeated, send mails in `after`.
+- **After** runs once the write is stored. It cannot be undone, so an error there goes to the log and the caller still gets a success. It runs before the answer is sent: hand long work to your job queue.
+- Hooks are normal functions, not `async`.
+
 ## Writing from your own code: FlashOperations
 
 A custom route that writes straight to the database skips everything FlashAPI does around a write. Write through `FlashOperations` and you keep it: audit trail, webhooks, real-time events, cache eviction, soft delete, and the tenant or owner scope of the caller.
@@ -255,12 +300,14 @@ async def checkout(request: Request):
 | `ops.create(Model, data, user=, set=)` | the new record |
 | `ops.update(Model, id, data, user=, set=)` | the updated record |
 | `ops.delete(Model, id, user=)` / `ops.restore(Model, id, user=)` | nothing |
+| `ops.stats(Model, user=, group_by=, metrics=, filters=, search=, sort=, size=)` | counts, sums and averages ([Figures](features.md#figures)) |
 | `ops.history(Model, id, user=)` | the audit entries |
+| `ops.check_create(Model, data, user=)`, `ops.check_update(Model, id, data, user=)` | the same refusals as the write, and nothing is written |
 
 - **Who is the caller.** Pass `user=` on a route: the model's tenant or owner scope applies, and the audit trail names the user. Leave it out in a job: nothing is restricted.
 - **Permissions are yours.** `FlashOperations` does not check `access=`. On a route, decide who may call it.
 - **What `data` may contain.** The same as a request body: read-only and hidden fields are ignored. Put what only your code may write in `set`.
-- **Errors.** A refusal raises `FlashAPIError` with a stable `code` (`NOT_FOUND`, `UNKNOWN_REFERENCE`, `VALIDATION_FAILED`, `ACCESS_DENIED`). Raised out of a FastAPI or Flask route, it becomes a [problem document](errors.md). On Django, add `flashapi.adapters.django.FlashAPIErrorMiddleware` to `MIDDLEWARE`.
+- **Errors.** A refusal raises `FlashAPIError` with a stable `code` (`NOT_FOUND`, `UNKNOWN_REFERENCE`, `VALIDATION_FAILED`, `DUPLICATE_VALUE`, `ACCESS_DENIED`). Raised out of a FastAPI or Flask route, it becomes a [problem document](errors.md). On Django, add `flashapi.adapters.django.FlashAPIErrorMiddleware` to `MIDDLEWARE`.
 - **Real-time events** are sent to the WebSocket subscribers allowed to see the record, as for a generated route.
 
 ## A route of your own with the rules of a model
@@ -433,14 +480,14 @@ async def add_to_cart(request: Request):
     quantity = body.get("quantity", 1)
 
     # Verify product exists and has stock
-    product = flash._storage.get("products", product_id)
+    product = flash.operations.find("products", product_id)
     if not product:
         raise HTTPException(404, "Product not found")
     if not product.get("in_stock"):
         raise HTTPException(400, "Product out of stock")
 
     # Add to cart (your logic)
-    cart_item = flash._storage.create("cartitems", {
+    cart_item = flash.operations.create("cartitems", {
         "cart_id": body["cart_id"],
         "product_id": product_id,
         "quantity": quantity,
@@ -455,8 +502,7 @@ async def checkout(request: Request):
     cart_id = body["cart_id"]
 
     # Get all items in cart
-    all_items = flash._storage.list_all("cartitems")
-    cart_items = [i for i in all_items if i["cart_id"] == cart_id]
+    cart_items = flash.operations.list("cartitems", filters={"cart_id": cart_id}, size=100).items
 
     if not cart_items:
         raise HTTPException(400, "Cart is empty")
@@ -464,11 +510,11 @@ async def checkout(request: Request):
     # Calculate total
     total = 0
     for item in cart_items:
-        product = flash._storage.get("products", item["product_id"])
+        product = flash.operations.find("products", item["product_id"])
         total += product["price"] * item["quantity"]
 
     # Create order
-    order = flash._storage.create("orders", {
+    order = flash.operations.create("orders", {
         "customer_id": body["customer_id"],
         "total": total,
         "status": "confirmed",
@@ -476,7 +522,7 @@ async def checkout(request: Request):
 
     # Clear cart
     for item in cart_items:
-        flash._storage.delete("cartitems", item["id"])
+        flash.operations.delete("cartitems", item["id"])
 
     return {"order_id": order["id"], "total": total, "status": "confirmed"}
 
@@ -484,7 +530,7 @@ async def checkout(request: Request):
 @app.get("/reports/bestsellers", tags=["Reports"])
 async def bestsellers():
     # Custom aggregation logic
-    orders = flash._storage.list_all("orders")
+    orders = flash.operations.list("orders", sort="total,desc", size=100).items
     # ... your analytics logic ...
     return {"top_products": [...]}
 ```
@@ -537,10 +583,9 @@ def revenue_report():
 | File upload with processing | Custom endpoint | Resize images, generate thumbnails, virus scan |
 | Dashboard statistics | Custom endpoint | Aggregations, JOINs, complex queries |
 | Webhook receiver | Custom endpoint | External service integration |
-| Export to CSV/PDF | Custom endpoint | File generation |
 | Search with ranking/scoring | Custom endpoint | Complex search beyond simple text match |
-| Send notifications | Custom endpoint | Side effects (push, email, SMS) |
-| Bulk operations | Custom endpoint | Create/update many items at once |
+| Send notifications | FlashAPI + a [hook](#hooks-your-code-around-every-write) | It follows a write |
+| Compute or check a field | FlashAPI + a [hook](#hooks-your-code-around-every-write) | It comes before a write |
 | Admin approve/reject | Custom endpoint | State machine with validation rules |
 | CRUD for a simple settings table | FlashAPI | Standard CRUD |
 | CRUD for reference data (categories, tags) | FlashAPI | Standard CRUD |

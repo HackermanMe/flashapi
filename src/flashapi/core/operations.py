@@ -10,26 +10,22 @@ limits of a request body (read-only fields are ignored); what only the applicati
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from typing import Any
 
-from flashapi.core.access import Access, queryable_fields
+from flashapi.core import stats as figures
+from flashapi.core.access import Access
+from flashapi.core.constraints import broken
 from flashapi.core.effects import record_write
+from flashapi.core.hooks import BoundHooks, Change, Hooks
+from flashapi.core.listing import build_query, fetch
+from flashapi.core.problem import FlashAPIError, conflict
 from flashapi.core.response import create_list_response
 from flashapi.core.schema import FlashAPIConfigError
 from flashapi.core.visibility import filter_input, filter_response, missing_fields
-from flashapi.features import apply_filters, apply_search, apply_sorting, paginate
-
-_STATUS = {"AUTHENTICATION_REQUIRED": 401, "NOT_FOUND": 404, "ACCESS_DENIED": 403, "UNKNOWN_REFERENCE": 400, "VALIDATION_FAILED": 400}
-
-
-class FlashAPIError(Exception):
-    """A refusal with a stable code. Out of a FlashAPI route it becomes a problem document."""
-
-    def __init__(self, code: str, message: str, **extra: Any) -> None:
-        super().__init__(message)
-        self.code, self.message, self.status, self.extra = code, message, _STATUS[code], extra
+from flashapi.features.pagination import MAX_SIZE
 
 
 class Record(dict):
@@ -58,9 +54,19 @@ class FlashOperations:
         self._access, self._audit, self._webhook, self._metrics = access, audit, webhook, metrics
         self._broadcast = broadcast or self._broadcast_now
         self._schemas: dict[Any, Any] = {}
+        self._hooks = BoundHooks()
 
     def register(self, schema, model_class: type) -> None:
         self._schemas.update({model_class: schema, schema.plural: schema, schema.name: schema})
+
+    def use(self, hooks: Hooks | None) -> None:
+        """Once every model is registered: a hook for an unknown one is refused."""
+        if hooks is not None:
+            self._hooks = hooks.bind(self._schemas.get)
+
+    @property
+    def audited(self) -> bool:
+        return self._audit is not None
 
     # -- reads -------------------------------------------------------------
 
@@ -73,14 +79,29 @@ class FlashOperations:
              sort: str | None = None, search: str | None = None, deleted: bool = False) -> Page:
         schema, role = self._resolve(entity, user)
         scope = self._access.scope(user, role, schema)
-        items = [] if scope is None else self._access.storages[schema.plural].list_all(
-            schema.plural, only_deleted=deleted and schema.soft_delete,
+        params = {k: str(v) for k, v in (filters or {}).items()}
+        page, size = max(0, page), min(max(1, size), MAX_SIZE)
+        query = build_query(
+            schema, {**params, "sort": sort, "search": search}, scope=scope, page=page, size=size,
+            only_deleted=deleted and schema.soft_delete,
         )
-        items = [i for i in items if all(i.get(k) == v for k, v in (scope or {}).items())]
-        fields = queryable_fields(schema)
-        items = apply_sorting(apply_search(apply_filters(items, filters or {}, fields), search, fields), sort, fields)
-        page_items, total = paginate(items, page, size)
+        page_items, total = ([], 0) if scope is None else fetch(self._access.storages[schema.plural], schema, query)
         return Page([Record(i, schema) for i in page_items], total, page, size)
+
+    def stats(self, entity, *, user=None, group_by: str | None = None, metrics: list[str] | None = None,
+              filters: dict | None = None, search: str | None = None, sort: str | None = None,
+              size: int = figures.DEFAULT_GROUPS, deleted: bool = False) -> dict:
+        """How many records match, and their figures: metrics=["sum:total"], group_by="status" or "created_at:month"."""
+        schema, role = self._resolve(entity, user)
+        scope = self._access.scope(user, role, schema)
+        params = {k: str(v) for k, v in (filters or {}).items()}
+        plan = figures.plan(schema, {
+            **params, "search": search, "groupBy": group_by, "metrics": ",".join(metrics or ()), "sort": sort,
+            "size": size, "deleted": deleted,
+        }, scope=scope)
+        if scope is None:
+            return {"data": [], "meta": {"total": 0, "truncated": False}}
+        return figures.stats(self._access.storages[schema.plural], schema, plan)
 
     def history(self, entity, id, *, user=None) -> list[dict]:
         schema, role = self._resolve(entity, user)
@@ -93,13 +114,15 @@ class FlashOperations:
 
     def create(self, entity, data: dict, *, user=None, set: dict | None = None) -> dict:
         schema, data = self._prepare(entity, data, user, set)
-        item = self._access.storages[schema.plural].create(schema.plural, data)
+        self._audit_ready(schema)
+        with self._storing(schema):
+            item = self._access.storages[schema.plural].create(schema.plural, data)
         self._done("CREATE", schema, item, user)
         return Record(item, schema)
 
     def check_create(self, entity, data: dict, *, user=None, set: dict | None = None) -> None:
         """Everything create() checks, without writing: the same refusals, nothing stored."""
-        self._prepare(entity, data, user, set)
+        self._prepare(entity, data, user, set, dry_run=True)
 
     def discard(self, entity, record: dict) -> None:
         """Take back a record this instance just created: no audit, no webhook, no event."""
@@ -109,26 +132,31 @@ class FlashOperations:
         )
 
     def update(self, entity, id, data: dict, *, user=None, set: dict | None = None) -> dict:
-        schema, role = self._resolve(entity, user)
-        old = self._access.readable(user, role, schema, id, schema.lookup_field)
-        if old is None:
-            raise _not_found(schema)
-        data = {**self._access.writable_on_update(user, role, schema, filter_input(data, schema)), **(set or {})}
-        self._check(user, role, schema, data)
+        schema, old, data = self._prepare_update(entity, id, data, user, set)
+        self._audit_ready(schema)
         storage = self._access.storages[schema.plural]
-        item = storage.update(schema.plural, id, data, lookup_field=schema.lookup_field) if data else old
+        with self._storing(schema):
+            item = storage.update(schema.plural, id, data, lookup_field=schema.lookup_field) if data else old
         if item is None:
             raise _not_found(schema)
         self._done("UPDATE", schema, item, user, old=old)
         return Record(item, schema)
 
+    def check_update(self, entity, id, data: dict, *, user=None, set: dict | None = None) -> dict:
+        """Everything update() checks, without writing. Returns the values that would be written."""
+        return self._prepare_update(entity, id, data, user, set, dry_run=True)[2]
+
     def delete(self, entity, id, *, user=None) -> None:
         schema, role = self._resolve(entity, user)
         existing = self._access.readable(user, role, schema, id, schema.lookup_field)
+        if existing is None:
+            raise _not_found(schema)
+        self._hooks.before(Change("delete", schema.name, user, record=dict(existing)))
+        self._audit_ready(schema)
         storage = self._access.storages[schema.plural]
-        if existing is None or not storage.delete(
-            schema.plural, id, soft=schema.soft_delete, lookup_field=schema.lookup_field,
-        ):
+        with self._storing(schema):
+            deleted = storage.delete(schema.plural, id, soft=schema.soft_delete, lookup_field=schema.lookup_field)
+        if not deleted:
             raise _not_found(schema)
         self._done("DELETE", schema, existing, user)
 
@@ -242,21 +270,56 @@ class FlashOperations:
             return {}
         return {name if any(f.name == name for f in schema.fields) else f"{name}_id": owner}
 
-    def _prepare(self, entity, data: dict, user, set: dict | None):
+    @contextmanager
+    def _storing(self, schema):
+        """A refusal of the database is the fault of the data, not of the server."""
+        try:
+            yield
+        except Exception as e:
+            refused = conflict(e, {f.name for f in schema.fields if not f.hidden})
+            if refused is None:
+                raise
+            raise refused from e
+
+    def _prepare(self, entity, data: dict, user, set: dict | None, *, dry_run: bool = False):
         schema, role = self._resolve(entity, user)
         scope = self._access.scope(user, role, schema)
         if scope is None:
             raise FlashAPIError("ACCESS_DENIED", "Forbidden")
         data = {**filter_input(data, schema), **scope, **self._current_user(schema, user), **(set or {})}
+        data = self._hooks.before(Change("create", schema.name, user, data, dry_run=dry_run))
         self._check(user, role, schema, data, creating=True)
         return schema, data
 
+    def _prepare_update(self, entity, id, data: dict, user, set: dict | None, *, dry_run: bool = False):
+        schema, role = self._resolve(entity, user)
+        old = self._access.readable(user, role, schema, id, schema.lookup_field)
+        if old is None:
+            raise _not_found(schema)
+        data = {**self._access.writable_on_update(user, role, schema, filter_input(data, schema)), **(set or {})}
+        data = self._hooks.before(Change("update", schema.name, user, data, record=dict(old), dry_run=dry_run))
+        self._check(user, role, schema, data)
+        return schema, old, data
+
     def _check(self, user, role, schema, data: dict, *, creating: bool = False) -> None:
-        refused = missing_fields(schema, data) if creating else []
+        required = {f.name for f in schema.fields if f.required}
+        refused = missing_fields(schema, data) if creating else [
+            {"field": name, "message": "Field required"} for name, value in data.items() if value is None and name in required
+        ]
+        limits = {f.name: f for f in schema.fields}
+        for name, value in data.items():
+            problem = broken(limits[name], value) if name in limits else None
+            if problem:
+                refused.append({"field": name, "message": problem})
         if refused:
             raise FlashAPIError("VALIDATION_FAILED", "Validation failed", details=refused)
         if not self._access.references_allowed(user, role, schema, data):
             raise FlashAPIError("UNKNOWN_REFERENCE", "Unknown reference")
+
+    def _audit_ready(self, schema) -> None:
+        """A write that could not be audited must fail before it changes anything."""
+        if self._audit and schema.audit:
+            self._audit.ready()
 
     def _done(self, action: str, schema, record: dict, user, old: dict | None = None) -> None:
         auth = self._access.auth
@@ -266,6 +329,7 @@ class FlashOperations:
             audit=self._audit, webhook=self._webhook, metrics=self._metrics,
         )
         self._broadcast(schema, action, record)
+        self._hooks.after(Change(action.lower(), schema.name, user, record=dict(record), old=dict(old) if old else None))
 
     def _broadcast_now(self, schema, action: str, record: dict) -> None:
         from flashapi.features.websocket import EVENT_MAP, broadcast_event

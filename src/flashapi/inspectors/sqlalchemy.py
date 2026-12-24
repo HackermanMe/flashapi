@@ -35,10 +35,15 @@ class SQLAlchemyInspector(Inspector):
 
         for col in table.columns:
             field_type = _map_sa_type(col.type)
-            constraints = {}
+            constraints = {"zoned": True} if getattr(col.type, "timezone", False) else {}
 
             if hasattr(col.type, "length") and col.type.length:
                 constraints["max_length"] = col.type.length
+            if getattr(col.type, "enums", None):
+                members = col.type.enum_class
+                constraints = {"enum": [m.value for m in members] if members else list(col.type.enums)}
+                if members:
+                    constraints["enum_names"] = list(col.type.enums)  # how the database keeps them
 
             relation = None
             if col.foreign_keys:

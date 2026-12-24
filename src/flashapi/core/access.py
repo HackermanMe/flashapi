@@ -83,14 +83,21 @@ class Access:
         if user is None:
             return None, "public", 401
         role = self.auth.get_role(user)
+        return user, role, None if self._holds(user, role, schema, operation) else 403
+
+    def _holds(self, user, role: str, schema: ModelSchema, operation: str) -> bool:
         try:
             permissions = set(self.auth.get_permissions(user))
         except Exception:
             logging.getLogger("flashapi").exception("get_permissions failed: access denied")
-            return user, role, 403
-        if not check_access(role, schema.access, operation, permissions) or self.scope(user, role, schema) is None:
-            return user, role, 403
-        return user, role, None
+            return False
+        return check_access(role, schema.access, operation, permissions) and self.scope(user, role, schema) is not None
+
+    def may(self, user, schema: ModelSchema, operation: str) -> bool:
+        """Whether a caller already identified (None: nobody) is allowed an operation."""
+        if self.auth is None or (not schema.scope and _is_public(schema.access, operation)):
+            return True
+        return user is not None and self._holds(user, self.auth.get_role(user), schema, operation)
 
     def _forged(self, request) -> bool:
         """A write that carries cookies and comes from another site: CSRF."""
@@ -118,6 +125,24 @@ class Access:
         record = self.readable(user, role, schema, item_id)
         return None if record is None else filter_response(record, schema)
 
+    def expand(self, request, items: list[dict], wanted: str, expandable: dict[str, str]) -> list[dict]:
+        """?expand=author,publisher: the related records next to each item. Each one is read once."""
+        names = [n for n in dict.fromkeys(part.strip() for part in wanted.split(",")) if n in expandable]
+        seen: dict = {}
+        expanded = []
+        for item in items:
+            item = dict(item)
+            for name in names:
+                key = (expandable[name], item.get(f"{name}_id"))
+                if key[1] is None:
+                    continue
+                if key not in seen:
+                    seen[key] = self.related(request, *key)
+                if seen[key]:
+                    item[name] = seen[key]
+            expanded.append(item)
+        return expanded
+
     def references_allowed(self, user, role: str, schema: ModelSchema, data: dict) -> bool:
         """Whether the relations written point inside the scope of the user."""
         for f in schema.fields:
@@ -139,8 +164,7 @@ class Access:
 
     def find_any(self, schema: ModelSchema, item_id, lookup_field: str = "id") -> dict | None:
         """Like storage.get, soft-deleted records included."""
-        records = self.storages[schema.plural].list_all(schema.plural, include_deleted=True)
-        return next((r for r in records if str(r.get(lookup_field)) == str(item_id)), None)
+        return self.storages[schema.plural].get_any(schema.plural, item_id, lookup_field=lookup_field)
 
     def may_restore(self, user, role: str, schema: ModelSchema, item_id, lookup_field: str):
         """The deleted record if it is in the scope of the user, else None."""
@@ -157,7 +181,7 @@ class Access:
         # A record deleted for good has no tenant any more: only unrestricted users see its history
         if scope is None or (scope and (record is None or not _matches(record, scope))):
             return None
-        entity_id = item_id if record is None else record.get("id", item_id)
+        entity_id = item_id if record is None else record.get(schema.key, item_id)
         entries = audit.get_history(schema.name, entity_id)
         for entry in entries:
             if entry.get("changes"):
@@ -167,7 +191,9 @@ class Access:
     def event(self, schema: ModelSchema, action: str, record: dict) -> dict:
         """The data of a real-time event, and who may receive it."""
         if action in ("DELETE", "RESTORE"):
-            data = {"id": str(record.get("id", ""))}
+            data = {"id": str(record.get(schema.key, ""))}
+            if schema.lookup_field in response_fields(schema):
+                data[schema.lookup_field] = data["id"] if schema.lookup_field == "id" else record.get(schema.lookup_field)
         else:
             data = filter_response(record, schema)
 
@@ -189,7 +215,7 @@ class Access:
                 and _matches(record, scope)
             )
 
-        return {"data": data, "allow": allow}
+        return {"data": data, "allow": allow, "path": schema.plural}
 
     def dashboard_status(self, request) -> int | None:
         """None if the caller may read the metrics, else 401 or 403."""

@@ -10,17 +10,16 @@ import uuid
 from datetime import date, datetime, time
 from typing import Any
 
-from flashapi.core.operations import FlashAPIError
+from flashapi.core.constraints import broken
+from flashapi.core.problem import FlashAPIError, explain
 from flashapi.core.schema import FieldType, ModelSchema
 from flashapi.core.visibility import writable_fields
+from flashapi.features.export import looks_like_formula
+from flashapi.features.filtering import UNREADABLE
 
 MODES = ("all", "partial")
 MAX_BYTES = 10 * 1024 * 1024
 _TRUE, _FALSE = {"true", "1"}, {"false", "0"}
-_BAD = {
-    FieldType.INTEGER: "INVALID_NUMBER", FieldType.FLOAT: "INVALID_NUMBER", FieldType.BOOLEAN: "INVALID_BOOLEAN",
-    FieldType.DATE: "INVALID_DATE", FieldType.TIME: "INVALID_TIME", FieldType.DATETIME: "INVALID_DATE_TIME",
-}
 
 
 class ImportRefused(Exception):
@@ -43,7 +42,7 @@ def template(schema: ModelSchema, fmt: str) -> tuple[bytes, str]:
     from flashapi.features.export import CONTENT_TYPES, EXPORTERS
 
     if fmt not in ("csv", "xlsx"):
-        raise ImportRefused("FORMAT_UNAVAILABLE", f"Unsupported format: {fmt}. Use csv or xlsx")
+        raise ImportRefused("INVALID_PARAMETER", f"Unsupported format: {fmt}. Use csv or xlsx")
     try:
         return EXPORTERS[fmt]([], [f.name for f in columns(schema)]), CONTENT_TYPES[fmt]
     except ImportError as e:
@@ -70,7 +69,9 @@ def _table(raw: bytes, filename: str) -> list[list[Any]]:
         raise ImportRefused("FILE_NOT_UTF8", "The file must be encoded in UTF-8") from e
     head = text.split("\n", 1)[0]
     separator = max((",", ";", "\t"), key=head.count)
-    return list(csv.reader(io.StringIO(text, newline=""), delimiter=separator))
+    rows = csv.reader(io.StringIO(text, newline=""), delimiter=separator)
+    # exports put a quote before text that looks like a formula: take it off
+    return [[cell[1:] if cell.startswith("'") and looks_like_formula(cell) else cell for cell in row] for row in rows]
 
 
 def _blank(cell: Any) -> bool:
@@ -110,12 +111,14 @@ def _cell(field, cell: Any) -> Any:
         return None
     kind = field.type
     text = cell.strip() if isinstance(cell, str) else cell
-    bad = _BAD.get(kind, "INVALID_VALUE")
+    bad = UNREADABLE.get(kind, "INVALID_VALUE")
     try:
         value = _convert(kind, text, cell, bad)
     except (ValueError, TypeError) as e:
         raise _Unreadable(bad, f"Cannot read {str(cell)!r}") from e
-    _constrain(field, value)
+    problem = broken(field, value)
+    if problem:
+        raise _Unreadable("INVALID_VALUE", problem)
     return value
 
 
@@ -145,20 +148,6 @@ def _convert(kind: FieldType, text: Any, cell: Any, bad: str) -> Any:
     if kind == FieldType.JSON:
         return json.loads(text) if isinstance(text, str) else text
     return cell if isinstance(cell, str) else str(cell)
-
-
-def _constrain(field, value: Any) -> None:
-    c = field.constraints
-    if isinstance(value, str):
-        if c.get("max_length") and len(value) > c["max_length"]:
-            raise _Unreadable("INVALID_VALUE", f"At most {c['max_length']} characters")
-        if c.get("min_length") and len(value) < c["min_length"]:
-            raise _Unreadable("INVALID_VALUE", f"At least {c['min_length']} characters")
-    elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        if c.get("min_value") is not None and value < c["min_value"]:
-            raise _Unreadable("INVALID_VALUE", f"At least {c['min_value']}")
-        if c.get("max_value") is not None and value > c["max_value"]:
-            raise _Unreadable("INVALID_VALUE", f"At most {c['max_value']}")
 
 
 # -- the import ---------------------------------------------------------------
@@ -202,7 +191,9 @@ def run(ops, schema: ModelSchema, user, raw: bytes | None, filename: str, *,
         try:
             created.append(ops.create(schema.name, data, user=user))
         except Exception as e:  # a refusal the checks could not foresee, e.g. a unique key
-            errors.append({"row": number, "code": _storage_code(e), "message": "The record could not be stored"})
+            refused = explain(e)
+            named = refused.extra.get("details") or [{"message": refused.message}]
+            errors += [{"row": number, **({"column": d["field"]} if "field" in d else {}), "code": refused.code, "message": d["message"]} for d in named]
             if mode == "all":
                 for record in created:
                     ops.discard(schema.name, record)
@@ -236,10 +227,6 @@ def _refusals(ops, schema, user, number: int, data: dict) -> list[dict]:
             return [{"row": number, "column": d["field"], "code": "VALIDATION_FAILED", "message": d["message"]} for d in details]
         return [{"row": number, "code": "VALIDATION_FAILED" if e.code == "VALIDATION_FAILED" else "INVALID_VALUE", "message": e.message}]
     return []
-
-
-def _storage_code(error: Exception) -> str:
-    return "DUPLICATE_VALUE" if "unique" in str(error).lower() or "integrity" in type(error).__name__.lower() else "INTERNAL_ERROR"
 
 
 def report_csv(report: dict) -> bytes:

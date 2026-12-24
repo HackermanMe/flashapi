@@ -95,7 +95,7 @@ def test_an_invalid_page_parameter(call):
 
 def test_an_unsupported_export_format(call):
     r = call("get", "/api/books/export?format=exe", headers=ANN)
-    assert (r.status, r.body["code"]) == (400, "FORMAT_UNAVAILABLE")
+    assert (r.status, r.body["code"]) == (400, "INVALID_PARAMETER")
 
 
 def test_a_refused_field_is_named(call):

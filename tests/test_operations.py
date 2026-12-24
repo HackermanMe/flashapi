@@ -81,8 +81,8 @@ def test_a_write_leaves_the_traces_of_a_route(world):
     assert len(events) == 3
     # the history of a hard-deleted record is for unrestricted callers
     history = ops.history(Team, team["id"])
-    assert [entry["action"] for entry in history] == ["CREATE", "UPDATE", "DELETE"]
-    assert history[0]["performedBy"] == ANN
+    assert [entry["action"] for entry in history] == ["DELETE", "UPDATE", "CREATE"]
+    assert history[-1]["performedBy"] == ANN
     assert history[1]["changes"]["name"] == {"from": "Reds", "to": "Blues"}
 
 

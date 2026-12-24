@@ -10,7 +10,7 @@ def record_write(
     audit=None, webhook=None, metrics=None,
 ) -> None:
     """Count, audit and send the webhook of a CREATE, UPDATE or DELETE. `old` is for UPDATE."""
-    record_id = (old or record).get("id", "")
+    record_id = (old or record).get(schema.key, "")
     if metrics:
         metrics.record(action, schema.name, str(record_id))
     if audit and schema.audit:

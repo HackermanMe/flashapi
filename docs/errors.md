@@ -29,18 +29,25 @@ Every error FlashAPI sends is a problem document ([RFC 9457](https://www.rfc-edi
 
 | Status | Codes |
 |--------|-------|
-| 400 | `INVALID_REQUEST`, `MALFORMED_BODY`, `VALIDATION_FAILED`, `INVALID_PARAMETER`, `UNKNOWN_REFERENCE`, `LIST_EXPECTED`, `FORMAT_UNAVAILABLE`, `FEATURE_DISABLED` |
+| 400 | `INVALID_REQUEST`, `MALFORMED_BODY`, `VALIDATION_FAILED`, `INVALID_PARAMETER`, `UNKNOWN_REFERENCE`, `LIST_EXPECTED`, `UNKNOWN_FILTER`, `UNSUPPORTED_SORT`, `INVALID_NUMBER`, `INVALID_DATE`, `INVALID_TIME`, `INVALID_DATE_TIME`, `INVALID_VALUE`, `FORMAT_UNAVAILABLE`, `FEATURE_DISABLED`, `APPROVAL_INVALID`, `IDENTIFIER_REQUIRED` |
 | 401 | `AUTHENTICATION_REQUIRED` |
 | 403 | `ACCESS_DENIED` |
 | 404 | `NOT_FOUND` |
 | 405 | `OPERATION_NOT_ALLOWED` |
-| 409 | `IDEMPOTENCY_IN_PROGRESS` |
-| 413 | `TOO_MANY_ITEMS` |
+| 409 | `DUPLICATE_VALUE`, `REFERENCE_CONFLICT`, `DATA_CONFLICT`, `IDEMPOTENCY_IN_PROGRESS`, `CONCURRENT_UPDATE` |
+| 413 | `TOO_MANY_ITEMS`, `BODY_TOO_LARGE` |
 | 422 | `IDEMPOTENCY_CONFLICT` |
 | 429 | `RATE_LIMITED` |
 | 500 | `INTERNAL_ERROR` |
 
+`DUPLICATE_VALUE` is a value that must be unique and is taken, with the field in `details` when the database says it. `REFERENCE_CONFLICT` is a record that others still use, or one that points at nothing. `DATA_CONFLICT` is any other refusal of the database: the reason is in the server log.
+
 A record of another tenant is reported as `NOT_FOUND`, never `ACCESS_DENIED`.
+
+## What changed in 0.7
+
+- What the database refuses is a `409`: a duplicate, or the deletion of a record still in use, was a `500`.
+- Bulk answers have `errors`, one per refused item. They only had a count.
 
 ## What changed in 0.6
 

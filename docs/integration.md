@@ -570,12 +570,14 @@ Model(
     only=["list", "read"],    # Keep ONLY these operations.
     plural="custom-name",     # Override auto-pluralization.
     soft_delete=False,        # Soft delete on DELETE. Default: False.
-    audit=False,              # Audit trail (/history). Default: False.
+    audit=True,               # Audit trail (/history). Default: True.
     lookup_field="id",        # Field used in URLs. Default: "id".
     access=None,              # Access control. Default: None (public).
     scope=None,               # Data isolation. Default: None (no filtering).
     tenant_field=None,        # Column for tenant isolation.
     owner_field=None,         # Column for owner isolation.
+    stats=True,               # GET /api/{entities}/stats: counts, sums and averages.
+    mcp=True,                 # Operations given to AI agents when mcp= is on. Default: all.
 )
 ```
 
