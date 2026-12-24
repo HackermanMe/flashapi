@@ -82,6 +82,7 @@ def field_schema(field: FieldSchema) -> dict:
     prop = dict(FIELD_TYPE_TO_OPENAPI.get(field.type, {"type": "string"}))
     for limit, name in (
         ("max_length", "maxLength"), ("min_length", "minLength"), ("min_value", "minimum"), ("max_value", "maximum"),
+        ("above", "exclusiveMinimum"), ("below", "exclusiveMaximum"), ("pattern", "pattern"), ("enum", "enum"),
     ):
         if field.constraints.get(limit) is not None:
             prop[name] = field.constraints[limit]
@@ -99,6 +100,8 @@ def _build_model_schema(schema: ModelSchema) -> dict:
         if not field.required and not field.primary_key:
             kinds = prop["type"] if isinstance(prop["type"], list) else [prop["type"]]
             prop["type"] = [*kinds, "null"]
+            if "enum" in prop:
+                prop["enum"] = [*prop["enum"], None]
     return {"type": "object", "properties": properties, "required": list(properties)}
 
 

@@ -192,6 +192,16 @@ def test_names_of_the_tools(server):
     assert sorted(t["name"] for t in _rpc(server, "tools/list", {})["tools"]) == CASES["toolNames"]
 
 
+def test_description_for_the_interfaces(server):
+    status, answer = server("GET", "/api/describe")
+    expected = CASES["described"]
+    [entity] = answer["data"]
+    assert status == 200
+    assert {k: entity[k] for k in ("path", "name", "key")} == {k: expected[k] for k in ("path", "name", "key")}
+    assert entity["operations"][:5] == expected["operations"]
+    assert [{k: f[k] for k in expected["fields"][0]} for f in entity["fields"]] == expected["fields"]
+
+
 def test_description_for_the_generators(server):
     status, document = server("GET", server.openapi)
     assert status == 200

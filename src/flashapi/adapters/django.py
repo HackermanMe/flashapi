@@ -9,6 +9,7 @@ from flashapi.core.custom_routes import (
     custom_routes_to_openapi_paths,
     discover_django_views,
 )
+from flashapi.core.describe import describe as describe_for
 from flashapi.core.listing import answer
 from flashapi.core.operations import FlashAPIError, FlashOperations
 from flashapi.core.problem import MEDIA_TYPE, problem
@@ -47,6 +48,7 @@ def generate_urls(
     idempotency: bool | IdempotencyStore = False,
     strict_filters: bool = True,
     mcp: bool | MCP = False,
+    describe: bool = True,
 ):
     """Generate Django URL patterns for the given models (spec v1 compliant)."""
     urlpatterns = []
@@ -117,6 +119,8 @@ def generate_urls(
 
     if mcp:
         urlpatterns.extend(_create_mcp_views(McpServer(mcp, access, operations)))
+    if describe and "describe" not in access.schemas:
+        urlpatterns.append(_create_describe_view(access, audit_log is not None))
 
     # Rate limiting middleware class (user must add to MIDDLEWARE)
     if rate_limiter:
@@ -131,6 +135,19 @@ def generate_urls(
     urlpatterns.extend(_create_health_views())
 
     return urlpatterns
+
+
+def _create_describe_view(access, audited: bool):
+    from django.http import JsonResponse
+    from django.urls import path
+
+    def describe_view(request):
+        if request.method != "GET":
+            return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
+        # Django has no WebSocket of its own
+        return JsonResponse(describe_for(access, request, audited=audited), headers={"Cache-Control": "no-store"})
+
+    return path("describe/", describe_view, name="flashapi_describe")
 
 
 def _create_mcp_views(server: McpServer):

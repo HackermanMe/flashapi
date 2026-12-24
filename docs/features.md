@@ -7,6 +7,7 @@
 ## Table of Contents
 
 - [API Root](#api-root)
+- [Description for Interfaces](#description-for-interfaces)
 - [Automatic CRUD](#automatic-crud)
 - [Pagination](#pagination)
 - [Filtering](#filtering)
@@ -20,7 +21,9 @@
 - [Webhooks](#webhooks)
 - [Rate Limiting](#rate-limiting)
 - [Dashboard](#dashboard)
+- [Real-Time Events](#real-time-events)
 - [Field Visibility](#field-visibility)
+- [Limits on Values](#limits-on-values)
 - [Relation Type Inference](#relation-type-inference)
 - [Combining Parameters](#combining-parameters)
 - [Interactive Documentation](#interactive-documentation)
@@ -54,6 +57,30 @@ Response (200):
 ```
 
 This gives a discoverable entry point - any client can `GET /api/` and know what's available.
+
+---
+
+## Description for Interfaces
+
+`GET /api/describe` tells an interface what its user may do. `@flashapi/client` builds its tables, forms and admin panel from it.
+
+```json
+{
+  "data": [{
+    "path": "products",
+    "name": "Product",
+    "key": "id",
+    "operations": ["list", "read", "create", "update", "delete", "restore", "history", "export", "import", "bulk", "realtime"],
+    "fields": [
+      { "name": "name", "type": "string", "maxLength": 80, "read": true, "create": true, "update": true, "required": true },
+      { "name": "category_id", "type": "integer", "read": true, "create": true, "update": true, "required": false,
+        "relation": { "path": "categories", "key": "id" } }
+    ]
+  }]
+}
+```
+
+It follows the same access rules as the routes: a model, an operation or a relation the user cannot use is not listed. Hidden fields never are. A date with `zoned: true` is a moment in time: send it with its zone (`2026-01-05T10:00:00Z`). Switch it off with `describe=False`.
 
 ---
 
@@ -650,6 +677,36 @@ A live HTML dashboard + JSON metrics endpoint. Auto-enabled for all frameworks.
 
 ---
 
+## Real-Time Events
+
+With FastAPI and Flask, a client that connects to `/api/ws` hears about every write. It says what it wants to hear:
+
+```json
+{"action": "subscribe", "topic": "/topic/products"}
+```
+
+| Topic | Events |
+|-------|--------|
+| `/topic/entities` | All of them |
+| `/topic/{path}` | One model, by the path of its routes (`/topic/products`) |
+| `/topic/{model}` | The same, by the name of the class in lowercase (`/topic/product`) |
+
+```json
+{
+  "type": "ENTITY_UPDATED",
+  "entity": "Product",
+  "path": "products",
+  "data": { "id": 1, "name": "Laptop", "price": 999.99 },
+  "timestamp": "2026-07-14T15:30:00Z"
+}
+```
+
+`type` is `ENTITY_CREATED`, `ENTITY_UPDATED`, `ENTITY_DELETED` or `ENTITY_RESTORED`. An event only goes to the connections allowed to read the record.
+
+A browser cannot send an `Authorization` header when it opens a WebSocket, so a token in the address (`/api/ws?token=...`) is read as a Bearer token. Addresses end up in access logs: keep these tokens short-lived.
+
+---
+
 ## Field Visibility
 
 Control which fields appear in responses, inputs, and exports:
@@ -697,6 +754,28 @@ class User:
 | `export_exclude=True` | Yes | Yes | No |
 | `auto="uuid"` | Yes | No (auto-generated) | Yes |
 | `auto="datetime"` | Yes | No (auto-generated) | Yes |
+
+---
+
+## Limits on Values
+
+The limits a model declares are checked on create, update, import and on the tools of AI agents:
+
+```python
+class Product(BaseModel):
+    id: int
+    name: str = Field(max_length=80)
+    price: float = Field(ge=0)
+    status: Literal["draft", "published"] = "draft"
+```
+
+| Source | Limits read |
+|--------|-------------|
+| Pydantic | `min_length`, `max_length`, `ge`, `gt`, `le`, `lt`, `pattern`, `Literal`, `Enum` |
+| SQLAlchemy | length of `String`, values of `Enum` |
+| Django | `max_length`, `choices` |
+
+A broken limit is a `400 VALIDATION_FAILED` that names the field, and the limits appear in the OpenAPI document. The validators you write yourself (`@field_validator`, `clean()`) are not run: put such rules in a [custom route](custom-logic.md) that writes through `FlashOperations`.
 
 ---
 

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from datetime import date, datetime, time
 from decimal import Decimal
+from enum import Enum
 from types import UnionType
 from typing import Annotated, Any, Union, get_args, get_origin
 from uuid import UUID
 
+from flashapi.core.constraints import choices
 from flashapi.core.pluralize import pluralize
 from flashapi.core.schema import FieldSchema, FieldType, ModelSchema
 from flashapi.inspectors.base import Inspector
@@ -33,6 +35,9 @@ def resolve_type(annotation: Any) -> FieldType:
     if origin in (Union, UnionType):
         options = [a for a in get_args(annotation) if a is not type(None)]
         return resolve_type(options[0])
+    values = choices(annotation)
+    if values:
+        return TYPE_MAP.get(type(values[0]), FieldType.STRING)
     return TYPE_MAP.get(origin or annotation, FieldType.STRING)
 
 
@@ -52,6 +57,8 @@ class PydanticInspector(Inspector):
             constraints = self._extract_constraints(field_info)
             required = field_info.is_required()
             default = field_info.default if not required else None
+            if isinstance(default, Enum):
+                default = default.value
             visibility = self._extract_visibility(field_info)
 
             fields.append(FieldSchema(
@@ -80,6 +87,15 @@ class PydanticInspector(Inspector):
                 constraints["min_value"] = m.ge
             if hasattr(m, "le"):
                 constraints["max_value"] = m.le
+            if hasattr(m, "gt"):
+                constraints["above"] = m.gt
+            if hasattr(m, "lt"):
+                constraints["below"] = m.lt
+            if getattr(m, "pattern", None):
+                constraints["pattern"] = getattr(m.pattern, "pattern", m.pattern)
+        values = choices(field_info.annotation)
+        if values:
+            constraints["enum"] = values
         return constraints
 
     def _extract_visibility(self, field_info: Any) -> dict:

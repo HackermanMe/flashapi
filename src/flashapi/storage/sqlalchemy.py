@@ -5,26 +5,11 @@ from enum import Enum
 from typing import Any
 
 from flashapi.core.listing import beyond_reach
-from flashapi.core.problem import FlashAPIError
 from flashapi.core.schema import FieldType
 from flashapi.features.filtering import Untranslatable, typed, typed_scope
 from flashapi.storage.base import Storage
 
 SOFT_DELETE_FIELD = "deleted_at"
-
-
-def _choice(name: str, value: Any, column) -> Any:
-    """One of the choices of an Enum column, by value as it is read, or by name. SQLite would store
-    any other text, and no list could be read after that."""
-    if isinstance(value, Enum):
-        return value
-    members = list(column.enum_class or [])
-    found = next((m for m in members if m.value == value), None)
-    if found is not None or value in column.enums:
-        return value if found is None else found
-    choices = ", ".join(str(m.value) for m in members) or ", ".join(column.enums)
-    message = f"{name} must be one of: {choices}"
-    raise FlashAPIError("VALIDATION_FAILED", message, details=[{"field": name, "message": message}])
 
 
 class SQLAlchemyStorage(Storage):
@@ -54,8 +39,9 @@ class SQLAlchemyStorage(Storage):
                 coerced[key] = value
                 continue
 
-            if isinstance(col_type, EnumColumn):
-                coerced[key] = _choice(key, value, col_type)
+            if isinstance(col_type, EnumColumn) and col_type.enum_class and not isinstance(value, Enum):
+                # by value, as it is read; a name goes through as well
+                coerced[key] = next((m for m in col_type.enum_class if m.value == value), value)
             elif isinstance(col_type, DateTime) and isinstance(value, str):
                 coerced[key] = datetime.fromisoformat(value)
             elif isinstance(col_type, Date) and isinstance(value, str):

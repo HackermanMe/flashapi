@@ -7,6 +7,7 @@ Message format (server → client):
 {
   "type": "ENTITY_CREATED" | "ENTITY_UPDATED" | "ENTITY_DELETED" | "ENTITY_RESTORED",
   "entity": "Eleve",
+  "path": "eleves",
   "data": { ... },
   "timestamp": "2026-07-14T15:30:00Z"
 }
@@ -14,13 +15,13 @@ Message format (server → client):
 Subscribe message (client → server):
 {
   "action": "subscribe",
-  "topic": "/topic/entities" | "/topic/{entity}"
+  "topic": "/topic/entities" | "/topic/{entity}" | "/topic/{path}"
 }
 
 Unsubscribe message (client → server):
 {
   "action": "unsubscribe",
-  "topic": "/topic/entities" | "/topic/{entity}"
+  "topic": "/topic/entities" | "/topic/{entity}" | "/topic/{path}"
 }
 """
 
@@ -77,19 +78,40 @@ class WebSocketHub:
             if not self._subscribers[topic]:
                 del self._subscribers[topic]
 
-    def get_subscribers(self, entity: str) -> set:
+    def get_subscribers(self, entity: str, path: str | None = None) -> set:
         global_subs = self._subscribers.get("/topic/entities", set())
         entity_subs = self._subscribers.get(f"/topic/{entity.lower()}", set())
-        return global_subs | entity_subs
+        path_subs = self._subscribers.get(f"/topic/{path}", set()) if path else set()
+        return global_subs | entity_subs | path_subs
 
-    def build_message(self, event_type: str, entity: str, data: dict | None = None) -> str:
+    def build_message(self, event_type: str, entity: str, data: dict | None = None, path: str | None = None) -> str:
         message = {
             "type": event_type,
             "entity": entity,
             "data": data or {},
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-        return json.dumps(message)
+        if path:
+            message["path"] = path  # the one of the routes
+        return json.dumps(message, default=str)
+
+
+class _WithToken:
+    """A handshake whose token came in the address, seen as if it had come in its header."""
+
+    def __init__(self, request, token: str) -> None:
+        self._request = request
+        self.headers = {**dict(request.headers), "Authorization": f"Bearer {token}", "authorization": f"Bearer {token}"}
+
+    def __getattr__(self, name: str):
+        return getattr(self._request, name)
+
+
+def with_token(request):
+    """Browsers cannot add a header to a WebSocket: the client sends ?token= instead."""
+    args = getattr(request, "query_params", None)
+    token = (request.args if args is None else args).get("token")
+    return _WithToken(request, token) if token and not request.headers.get("authorization") else request
 
 
 _hub = WebSocketHub()
@@ -99,19 +121,21 @@ def get_hub() -> WebSocketHub:
     return _hub
 
 
-def broadcast_event(entity: str, event_type: str, data: dict | None = None, *, allow=None) -> None:
+def broadcast_event(
+    entity: str, event_type: str, data: dict | None = None, *, allow=None, path: str | None = None,
+) -> None:
     """Broadcast an event to all subscribers. Called by adapters after CRUD ops.
 
     This is a no-op if no WebSocket connections are active (zero overhead).
     """
     hub = get_hub()
-    subscribers = hub.get_subscribers(entity)
+    subscribers = hub.get_subscribers(entity, path)
     if allow is not None:
         subscribers = {conn for conn in subscribers if allow(conn)}
     if not subscribers:
         return
 
-    message = hub.build_message(event_type, entity, data)
+    message = hub.build_message(event_type, entity, data, path)
 
     dead = set()
     for conn in subscribers:
@@ -125,17 +149,17 @@ def broadcast_event(entity: str, event_type: str, data: dict | None = None, *, a
 
 
 async def broadcast_event_async(
-    entity: str, event_type: str, data: dict | None = None, *, allow=None,
+    entity: str, event_type: str, data: dict | None = None, *, allow=None, path: str | None = None,
 ) -> None:
     """Async version of broadcast_event for FastAPI/async frameworks."""
     hub = get_hub()
-    subscribers = hub.get_subscribers(entity)
+    subscribers = hub.get_subscribers(entity, path)
     if allow is not None:
         subscribers = {conn for conn in subscribers if allow(conn)}
     if not subscribers:
         return
 
-    message = hub.build_message(event_type, entity, data)
+    message = hub.build_message(event_type, entity, data, path)
 
     dead = set()
     for conn in subscribers:

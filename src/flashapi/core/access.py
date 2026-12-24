@@ -192,6 +192,8 @@ class Access:
         """The data of a real-time event, and who may receive it."""
         if action in ("DELETE", "RESTORE"):
             data = {"id": str(record.get(schema.key, ""))}
+            if schema.lookup_field in response_fields(schema):
+                data[schema.lookup_field] = data["id"] if schema.lookup_field == "id" else record.get(schema.lookup_field)
         else:
             data = filter_response(record, schema)
 
@@ -213,7 +215,7 @@ class Access:
                 and _matches(record, scope)
             )
 
-        return {"data": data, "allow": allow}
+        return {"data": data, "allow": allow, "path": schema.plural}
 
     def dashboard_status(self, request) -> int | None:
         """None if the caller may read the metrics, else 401 or 403."""

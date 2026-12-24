@@ -26,6 +26,7 @@ from typing import Any, NamedTuple
 from urllib.parse import parse_qs
 
 from flashapi.core.access import same_origin
+from flashapi.core.constraints import broken
 from flashapi.core.listing import available_fields
 from flashapi.core.problem import MEDIA_TYPE, FlashAPIError, problem
 from flashapi.core.response import create_list_response
@@ -495,20 +496,13 @@ def _wrong(field, value: Any) -> str | None:
     expected = _EXPECTED.get(field.type, str)
     if not isinstance(value, expected) or (isinstance(value, bool) and expected is not bool):
         return f"Must be of type {field.type.value}"
-    limits = field.constraints
     if isinstance(value, str):
         try:
             if field.type != FieldType.BINARY:
                 typed(field.type, value)
         except Untranslatable:
             return f"Must be a valid {field.type.value}"
-        if len(value) > (limits.get("max_length") or len(value)) or len(value) < (limits.get("min_length") or 0):
-            return f"Length must be between {limits.get('min_length') or 0} and {limits.get('max_length') or 'any'}"
-    elif isinstance(value, (int, float)):
-        low, high = limits.get("min_value"), limits.get("max_value")
-        if (low is not None and value < low) or (high is not None and value > high):
-            return f"Must be between {low} and {high}"
-    return None
+    return broken(field, value)
 
 
 def _refuse(details: list[dict]) -> FlashAPIError:

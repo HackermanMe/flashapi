@@ -15,6 +15,7 @@ from functools import wraps
 from typing import Any
 
 from flashapi.core.access import Access
+from flashapi.core.constraints import broken
 from flashapi.core.effects import record_write
 from flashapi.core.listing import build_query, fetch
 from flashapi.core.problem import FlashAPIError
@@ -259,7 +260,15 @@ class FlashOperations:
         return schema, old, data
 
     def _check(self, user, role, schema, data: dict, *, creating: bool = False) -> None:
-        refused = missing_fields(schema, data) if creating else []
+        required = {f.name for f in schema.fields if f.required}
+        refused = missing_fields(schema, data) if creating else [
+            {"field": name, "message": "Field required"} for name, value in data.items() if value is None and name in required
+        ]
+        limits = {f.name: f for f in schema.fields}
+        for name, value in data.items():
+            problem = broken(limits[name], value) if name in limits else None
+            if problem:
+                refused.append({"field": name, "message": problem})
         if refused:
             raise FlashAPIError("VALIDATION_FAILED", "Validation failed", details=refused)
         if not self._access.references_allowed(user, role, schema, data):

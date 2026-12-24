@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from dataclasses import MISSING
 from dataclasses import fields as dc_fields
+from enum import Enum
 from typing import get_type_hints
 
+from flashapi.core.constraints import choices
 from flashapi.core.pluralize import pluralize
 from flashapi.core.schema import FieldSchema, FieldType, ModelSchema
 from flashapi.inspectors.base import Inspector
@@ -30,9 +32,13 @@ class DataclassInspector(Inspector):
         except NameError:
             hints = {}  # a type only known while type checking
         for f in dc_fields(model_class):
-            field_type = resolve_type(hints.get(f.name, f.type))
+            hint = hints.get(f.name, f.type)
+            field_type = resolve_type(hint)
+            values = choices(hint)
             required = f.default is MISSING and f.default_factory is MISSING
             default = None if required else f.default
+            if isinstance(default, Enum):
+                default = default.value
             visibility = self._extract_visibility(f)
 
             schema_fields.append(FieldSchema(
@@ -40,6 +46,7 @@ class DataclassInspector(Inspector):
                 type=field_type,
                 required=required,
                 default=default,
+                constraints={"enum": values} if values else {},
                 **visibility,
             ))
 

@@ -9,6 +9,7 @@ from flashapi.core.custom_routes import (
     custom_routes_to_openapi_paths,
     discover_flask_views,
 )
+from flashapi.core.describe import describe as describe_for
 from flashapi.core.listing import answer
 from flashapi.core.operations import FlashAPIError, FlashOperations
 from flashapi.core.problem import MEDIA_TYPE, problem
@@ -51,6 +52,7 @@ def register_models(
     idempotency: bool | IdempotencyStore = False,
     strict_filters: bool = True,
     mcp: bool | MCP = False,
+    describe: bool = True,
 ) -> FlashOperations:
     """Register models on an existing Flask app. Returns the operations to use them from your own code."""
     from flask import Blueprint
@@ -145,6 +147,8 @@ def register_models(
 
     if mcp:
         _add_mcp_routes(blueprint, McpServer(mcp, access, operations))
+    if describe and "describe" not in access.schemas:
+        _add_describe_route(blueprint, access, audit_log is not None)
 
     # WebSocket
     _add_websocket_route(app, base_path, auth_backend, trusted_origins)
@@ -166,6 +170,20 @@ def register_models(
     _add_error_handlers(app, base_path)
     app.register_blueprint(blueprint)
     return operations
+
+
+def _add_describe_route(blueprint, access, audited: bool) -> None:
+    from importlib.util import find_spec
+
+    from flask import jsonify, request
+
+    realtime = find_spec("flask_sock") is not None
+
+    @blueprint.route("/describe", methods=["GET"], endpoint="flashapi_describe")
+    def describe_models():
+        response = jsonify(describe_for(access, request, audited=audited, realtime=realtime))
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
 
 def _add_mcp_routes(blueprint, server: McpServer) -> None:
@@ -194,7 +212,7 @@ def _add_websocket_route(app, base_path: str, auth_backend=None, origins=None) -
 
     from flask import request
 
-    from flashapi.features.websocket import get_hub
+    from flashapi.features.websocket import get_hub, with_token
 
     sock = Sock(app)
 
@@ -219,7 +237,7 @@ def _add_websocket_route(app, base_path: str, auth_backend=None, origins=None) -
         hub = get_hub()
         conn = _FlaskConnection(ws)
         try:
-            conn.user = auth_backend.authenticate(request) if auth_backend else None
+            conn.user = auth_backend.authenticate(with_token(request)) if auth_backend else None
         except Exception:
             conn.user = None  # this backend cannot read a WebSocket: protected events stay private
         try:

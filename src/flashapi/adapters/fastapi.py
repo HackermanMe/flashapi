@@ -11,6 +11,7 @@ from pydantic import BaseModel, create_model
 
 from flashapi.core import importing
 from flashapi.core.access import MAX_BULK_ITEMS, Access, same_origin
+from flashapi.core.describe import describe as describe_for
 from flashapi.core.listing import answer
 from flashapi.core.operations import FlashAPIError, FlashOperations
 from flashapi.core.problem import MEDIA_TYPE, problem
@@ -115,6 +116,7 @@ class FlashAPI:
         idempotency: bool | IdempotencyStore = False,
         strict_filters: bool = True,
         mcp: bool | MCP = False,
+        describe: bool = True,
     ) -> None:
         self._app = FastAPI(
             title="FlashAPI",
@@ -197,6 +199,8 @@ class FlashAPI:
         self._add_websocket_route()
         if mcp:
             self._add_mcp_routes(McpServer(mcp, self._access, self._operations))
+        if describe and "describe" not in self._access.schemas:
+            self._add_describe_route()
         self._add_api_root()
         self._add_health_routes()
         self._complete_openapi()
@@ -309,6 +313,12 @@ class FlashAPI:
                 return _refused(request, status)
             return metrics.get_metrics(webhook)
 
+    def _add_describe_route(self) -> None:
+        @self._app.get(f"{self._base_path}/describe", tags=["Root"], name="describe")
+        def describe_models(request: Request):
+            described = describe_for(self._access, request, audited=self._audit is not None, realtime=True)
+            return JSONResponse(described, headers={"Cache-Control": "no-store"})
+
     def _add_mcp_routes(self, server: McpServer) -> None:
         path = f"{self._base_path}/mcp"
 
@@ -333,7 +343,7 @@ class FlashAPI:
 
         from starlette.websockets import WebSocket, WebSocketDisconnect
 
-        from flashapi.features.websocket import get_hub
+        from flashapi.features.websocket import get_hub, with_token
 
         bp = self._base_path
         auth_backend = self._auth_backend
@@ -363,7 +373,7 @@ class FlashAPI:
             hub = get_hub()
             conn = _FastAPIConnection(websocket)
             try:
-                conn.user = auth_backend.authenticate(websocket) if auth_backend else None
+                conn.user = auth_backend.authenticate(with_token(websocket)) if auth_backend else None
             except Exception:
                 conn.user = None  # this backend cannot read a WebSocket: protected events stay private
             try:

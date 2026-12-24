@@ -10,6 +10,7 @@ import uuid
 from datetime import date, datetime, time
 from typing import Any
 
+from flashapi.core.constraints import broken
 from flashapi.core.operations import FlashAPIError
 from flashapi.core.schema import FieldType, ModelSchema
 from flashapi.core.visibility import writable_fields
@@ -115,7 +116,9 @@ def _cell(field, cell: Any) -> Any:
         value = _convert(kind, text, cell, bad)
     except (ValueError, TypeError) as e:
         raise _Unreadable(bad, f"Cannot read {str(cell)!r}") from e
-    _constrain(field, value)
+    problem = broken(field, value)
+    if problem:
+        raise _Unreadable("INVALID_VALUE", problem)
     return value
 
 
@@ -145,20 +148,6 @@ def _convert(kind: FieldType, text: Any, cell: Any, bad: str) -> Any:
     if kind == FieldType.JSON:
         return json.loads(text) if isinstance(text, str) else text
     return cell if isinstance(cell, str) else str(cell)
-
-
-def _constrain(field, value: Any) -> None:
-    c = field.constraints
-    if isinstance(value, str):
-        if c.get("max_length") and len(value) > c["max_length"]:
-            raise _Unreadable("INVALID_VALUE", f"At most {c['max_length']} characters")
-        if c.get("min_length") and len(value) < c["min_length"]:
-            raise _Unreadable("INVALID_VALUE", f"At least {c['min_length']} characters")
-    elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        if c.get("min_value") is not None and value < c["min_value"]:
-            raise _Unreadable("INVALID_VALUE", f"At least {c['min_value']}")
-        if c.get("max_value") is not None and value > c["max_value"]:
-            raise _Unreadable("INVALID_VALUE", f"At most {c['max_value']}")
 
 
 # -- the import ---------------------------------------------------------------
