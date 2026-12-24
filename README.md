@@ -26,7 +26,7 @@ FlashAPI generates a full REST API with CRUD, pagination, filtering, sorting, fu
 
 Part of the **FlashAPI Ecosystem** - ensuring SDK client compatibility across all backends (Python, Java Spring, Node.js).
 
-**New in 0.4.0:** Idempotency keys (prevent double-click/retry duplicates), cache layer with graceful fallback, currentUserField auto-injection, and audit enabled by default.
+**Ready for AI agents:** with `mcp=True`, assistants use your models as tools, with the rights of the user they work for. Writes have a dry run, deletes wait for a person, and the audit trail tells an agent from a human. See [AI agents](docs/mcp.md).
 
 ---
 
@@ -36,6 +36,7 @@ Part of the **FlashAPI Ecosystem** - ensuring SDK client compatibility across al
 |-----|-------------|
 | **[Integration Guide](docs/integration.md)** | Where to put FlashAPI in your project, new vs existing project |
 | **[Features](docs/features.md)** | CRUD, pagination, soft delete, bulk, export, audit, webhooks, rate limiting, dashboard |
+| **[AI agents (MCP)](docs/mcp.md)** | Your models as tools for assistants, with dry run, approvals and audit |
 | **[Import](docs/import.md)** | Fill a table from a CSV or XLSX file: template, dry run, report per row |
 | **[Relations](docs/relations.md)** | Nested routes, expand, how relations are detected |
 | **[Customization](docs/customization.md)** | Base path, Model wrapper, response format, feature toggles |
@@ -95,7 +96,7 @@ GET    /api/products/export    → Export (CSV/XLSX/PDF)
 GET    /api/dashboard          → Live dashboard
 ```
 
-Add `soft_delete=True` for restore + soft delete, `audit=True` for history endpoint.
+Wrap a model in `Model(...)` for more: `soft_delete=True` adds restore. The history of every record is kept (`audit=False` to turn it off).
 
 ### FastAPI (existing project)
 
@@ -112,7 +113,7 @@ async def health():
 
 # Mount FlashAPI: all routes under /api by default
 flash = FlashAPI(models=[Product, Order])
-app.mount("/api", flash.app)
+app.mount("/", flash.app)
 ```
 
 See [Integration Guide](docs/integration.md) for all patterns.
@@ -284,7 +285,7 @@ See [Custom Logic docs](docs/custom-logic.md) for patterns and decision guide.
 
 - **FlashAPI handles CRUD, you handle business logic.** No black magic, no monkey-patching.
 - **Standardized.** One SDK client works seamlessly across backends.
-- **Zero intrusion.** Does not modify your models, migrations, or existing code.
+- **Zero intrusion.** Does not modify your models, migrations, or existing code. It adds one table of its own, for the audit trail.
 - **Composable.** Use it for 2 models or 20. Mix with custom endpoints freely.
 - **Auth-agnostic.** Plug in any auth stack (OAuth2, JWT, session, OTP, magic links). FlashAPI never handles login/crypto - it only consumes auth decisions.
 - **Multi-tenant ready.** Built-in tenant/owner data isolation with zero custom code.

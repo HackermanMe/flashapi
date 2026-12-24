@@ -2,7 +2,9 @@
 
 from typing import Any
 
-from flashapi.core.schema import FieldType, ModelSchema
+from flashapi.core.listing import available_fields
+from flashapi.core.schema import FieldSchema, FieldType, ModelSchema
+from flashapi.core.visibility import response_fields, writable_fields
 
 FIELD_TYPE_TO_OPENAPI = {
     FieldType.STRING: {"type": "string"},
@@ -57,7 +59,7 @@ def generate_openapi_schema(
 
     for schema in schemas:
         components_schemas[schema.name] = _build_model_schema(schema)
-        components_schemas[f"{schema.name}Create"] = _build_model_schema(schema, exclude_auto=True)
+        components_schemas[f"{schema.name}Create"] = _build_input_schema(schema)
         model_paths = _build_paths(schema, trailing_slash=trailing_slash)
         paths.update(model_paths)
 
@@ -72,33 +74,53 @@ def generate_openapi_schema(
         "components": {
             "schemas": components_schemas,
         },
+        "x-flashapi": describe(schemas),
     }
 
 
-def _build_model_schema(schema: ModelSchema, *, exclude_auto: bool = False) -> dict:
+def field_schema(field: FieldSchema) -> dict:
+    prop = dict(FIELD_TYPE_TO_OPENAPI.get(field.type, {"type": "string"}))
+    for limit, name in (
+        ("max_length", "maxLength"), ("min_length", "minLength"), ("min_value", "minimum"), ("max_value", "maximum"),
+    ):
+        if field.constraints.get(limit) is not None:
+            prop[name] = field.constraints[limit]
+    return prop
+
+
+def _build_model_schema(schema: ModelSchema) -> dict:
+    """What a read returns: the visible fields, all present, null when empty."""
+    visible = response_fields(schema)
     properties = {}
-    required = []
-
     for field in schema.fields:
-        if exclude_auto and field.auto_generated:
+        if field.name not in visible:
             continue
-        prop = dict(FIELD_TYPE_TO_OPENAPI.get(field.type, {"type": "string"}))
-        if field.constraints.get("max_length"):
-            prop["maxLength"] = field.constraints["max_length"]
-        if field.constraints.get("min_length"):
-            prop["minLength"] = field.constraints["min_length"]
-        if field.constraints.get("min_value") is not None:
-            prop["minimum"] = field.constraints["min_value"]
-        if field.constraints.get("max_value") is not None:
-            prop["maximum"] = field.constraints["max_value"]
-        properties[field.name] = prop
-        if field.required and not field.primary_key:
-            required.append(field.name)
+        prop = properties[field.name] = field_schema(field)
+        if not field.required and not field.primary_key:
+            kinds = prop["type"] if isinstance(prop["type"], list) else [prop["type"]]
+            prop["type"] = [*kinds, "null"]
+    return {"type": "object", "properties": properties, "required": list(properties)}
 
-    result = {"type": "object", "properties": properties}
-    if required:
-        result["required"] = required
+
+def _build_input_schema(schema: ModelSchema) -> dict:
+    """What a create accepts."""
+    writable = writable_fields(schema)
+    fields = [f for f in schema.fields if f.name in writable]
+    result = {"type": "object", "properties": {f.name: field_schema(f) for f in fields}}
+    if any(f.required for f in fields):
+        result["required"] = [f.name for f in fields if f.required]
     return result
+
+
+def describe(schemas: list[ModelSchema]) -> dict:
+    """The models behind the paths, for tools that generate code (flashapi-types)."""
+    return {"entities": {
+        s.plural: {
+            "schema": s.name, "create": f"{s.name}Create", "key": s.lookup_field, "operations": s.permissions,
+            "filters": sorted(available_fields(s)),
+        }
+        for s in schemas
+    }}
 
 
 def _resolve_lookup_type(schema: ModelSchema) -> dict:

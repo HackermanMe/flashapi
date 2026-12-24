@@ -78,6 +78,7 @@ class AutoStorage(Storage):
         self._conn.create_function("flash_lower", 1, lambda v: v.lower() if isinstance(v, str) else v, deterministic=True)
         self.lock = threading.RLock()
         self._types: dict[str, dict[str, FieldType]] = {}  # table -> field -> type
+        self._defaults: dict[str, dict[str, Any]] = {}  # table -> field -> value
         self._soft_delete_tables: set[str] = set()
         self._auto_fields: dict[str, list[tuple[str, str]]] = {}  # table -> [(field_name, auto_type)]
 
@@ -85,6 +86,10 @@ class AutoStorage(Storage):
     def ensure_table(self, schema: ModelSchema, *, soft_delete: bool = True) -> None:
         table = _validate_identifier(schema.plural)
         self._types[schema.plural] = {f.name: f.type for f in schema.fields}
+        self._defaults[schema.plural] = {
+            f.name: f.default for f in schema.fields
+            if isinstance(f.default, (str, int, float, bool, list, dict, date, time, Decimal))
+        }
         columns = []
         for field in schema.fields:
             col_name = _validate_identifier(field.name)
@@ -119,7 +124,7 @@ class AutoStorage(Storage):
 
     @_one_at_a_time
     def create(self, table: str, data: dict[str, Any]) -> dict[str, Any]:
-        data = dict(data)
+        data = {**self._defaults.get(table, {}), **data}
         for field_name, auto_type in self._auto_fields.get(table, []):
             if field_name not in data:
                 data[field_name] = self._generate_auto_value(auto_type)

@@ -404,7 +404,9 @@ Si la dépendance n'est pas installée, FlashAPI retourne une **400** avec le me
 
 ## Audit Trail
 
-Every create, update, and delete is logged. View the history of any entity:
+Every create, update, and delete is logged in the table `flash_audit_log` of your own database (the
+SQLite file with Pydantic models and dataclasses, your engine with SQLAlchemy, your default database with
+Django). FlashAPI creates the table at the first use. View the history of any entity:
 
 ```
 GET /api/products/1/history
@@ -419,7 +421,8 @@ Response:
       "entityType": "Product",
       "entityId": "1",
       "timestamp": "2026-07-21T10:00:00+00:00",
-      "performedBy": "",
+      "performedBy": "ann",
+      "via": "",
       "changes": null
     },
     {
@@ -427,7 +430,8 @@ Response:
       "entityType": "Product",
       "entityId": "1",
       "timestamp": "2026-07-21T11:00:00+00:00",
-      "performedBy": "",
+      "performedBy": "ann",
+      "via": "mcp: my-agent/1.0",
       "changes": {"price": {"from": 999.99, "to": 899.99}}
     }
   ]
@@ -436,15 +440,24 @@ Response:
 
 ### Configuration
 
-Audit is **opt-in** (disabled by default). Enable it per-entity:
+Audit is **on by default**. Turn it off for a model with `Model(..., audit=False)`, or for the whole API
+with `audit=False` in `FlashAPI(...)`, `register_models(...)` or `generate_urls(...)`: the table is then not created.
+
+- `via` tells who made the write apart from the user: empty for a plain request, `mcp: <client>` for an [AI agent](mcp.md).
+- The entry is written right after the record, in its own transaction. If the server stops between the two,
+  the write stays and its entry is missing. When the table cannot be created, writes fail and change nothing.
+- If your database user may not create tables, create it yourself: `id`, `action`, `entity_type`, `entity_id`,
+  `timestamp`, `performed_by`, `via`, `changes` (all text, `id` generated).
+- The table is not one of your models: with Alembic, leave `flash_audit_log` out of `--autogenerate`
+  (`include_object`), otherwise it proposes to drop it.
 
 **FastAPI:**
 ```python
 from flashapi import Model
 
 FlashAPI(models=[
-    Product,                          # no audit (default)
-    Model(Invoice, audit=True),       # full audit trail
+    Invoice,                          # audited (default)
+    Model(Session, audit=False),      # no history, nothing logged
 ])
 ```
 
@@ -454,8 +467,8 @@ from flashapi import Model
 from flashapi.flask import register_models
 
 register_models(app, models=[
-    Product,                          # no audit (default)
-    Model(Invoice, audit=True),       # full audit trail
+    Invoice,                          # audited (default)
+    Model(Session, audit=False),      # no history, nothing logged
 ], engine=db.engine)
 ```
 
@@ -466,8 +479,8 @@ from flashapi.django import generate_urls
 
 urlpatterns = [
     path("api/", include(generate_urls(models=[
-        Product,                          # no audit (default)
-        Model(Invoice, audit=True),       # full audit trail
+        Invoice,                          # audited (default)
+        Model(Session, audit=False),      # no history, nothing logged
     ]))),
 ]
 ```

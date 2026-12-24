@@ -18,10 +18,12 @@ from flashapi.core.relations import find_expandable_fields, resolve_relations
 from flashapi.core.response import create_item_response, create_list_response
 from flashapi.core.schema import FieldType, Model, ModelSchema
 from flashapi.core.visibility import export_fields, filter_response, select_fields
+from flashapi.docs.openapi import generate_openapi_schema
 from flashapi.features.dashboard import DASHBOARD_HTML, MetricsCollector
 from flashapi.features.export import CONTENT_TYPES, EXPORTERS
 from flashapi.features.health import get_health_check
 from flashapi.features.idempotency import Idempotency, IdempotencyStore
+from flashapi.features.mcp import MCP, McpServer, Reply
 from flashapi.inspectors import inspect_model
 from flashapi.storage.auto import AutoStorage
 from flashapi.storage.cached import CachedStorage
@@ -111,6 +113,7 @@ class FlashAPI:
         trusted_origins: list[str] | None = None,
         idempotency: bool | IdempotencyStore = False,
         strict_filters: bool = True,
+        mcp: bool | MCP = False,
     ) -> None:
         self._app = FastAPI(
             title="FlashAPI",
@@ -132,9 +135,12 @@ class FlashAPI:
 
         # Audit
         self._audit = None
-        if audit and self._auto_storage:
-            from flashapi.features.audit import AuditLog
-            self._audit = AuditLog(self._auto_storage._conn)
+        if audit:
+            from flashapi.features.audit import AuditLog, SQLAlchemyAuditLog
+            self._audit = (
+                SQLAlchemyAuditLog(engine) if engine is not None
+                else AuditLog(self._auto_storage._conn, self._auto_storage.lock)
+            )
 
         # Webhooks
         self._webhook = None
@@ -188,8 +194,11 @@ class FlashAPI:
         self._add_error_handlers()
         self._add_dashboard_routes()
         self._add_websocket_route()
+        if mcp:
+            self._add_mcp_routes(McpServer(mcp, self._access, self._operations))
         self._add_api_root()
         self._add_health_routes()
+        self._complete_openapi()
 
     def _prepare_model(self, model_entry) -> None:
         wrapper = model_entry if isinstance(model_entry, Model) else Model(model_entry)
@@ -299,6 +308,25 @@ class FlashAPI:
                 return _refused(request, status)
             return metrics.get_metrics(webhook)
 
+    def _add_mcp_routes(self, server: McpServer) -> None:
+        path = f"{self._base_path}/mcp"
+
+        def respond(reply: Reply) -> Response:
+            return Response(reply.body, reply.status, reply.headers, reply.content_type)
+
+        @self._app.post(path, include_in_schema=False)
+        async def mcp(request: Request):
+            url = str(request.url.replace(query=""))
+            return respond(await run_in_threadpool(server.handle, request, await request.body(), url))
+
+        @self._app.get(f"{path}/approvals", include_in_schema=False)
+        def show_approval(request: Request, token: str = ""):
+            return respond(server.show_approval(request, token))
+
+        @self._app.post(f"{path}/approvals", include_in_schema=False)
+        async def approve(request: Request):
+            return respond(await run_in_threadpool(server.approve, request, await request.body()))
+
     def _add_websocket_route(self) -> None:
         import asyncio
 
@@ -362,6 +390,28 @@ class FlashAPI:
                 "dashboard": base + "dashboard/",
             }
             return {"resources": resources, "links": links}
+
+    def _complete_openapi(self) -> None:
+        """FastAPI documents what comes in; the models say what goes out."""
+        generated = generate_openapi_schema(self._schemas)
+        build = self._app.openapi
+
+        def openapi() -> dict:
+            if self._app.openapi_schema:
+                return self._app.openapi_schema
+            spec = build()
+            known = spec.setdefault("components", {}).setdefault("schemas", {})
+            for name, schema in generated["components"]["schemas"].items():
+                known.setdefault(name, schema)
+            for path, methods in generated["paths"].items():
+                for method, operation in methods.items():
+                    route = spec["paths"].get(self._base_path + path, {}).get(method)
+                    if route:
+                        route["responses"] = {**route["responses"], **operation["responses"]}
+            spec["x-flashapi"] = generated["x-flashapi"]
+            return spec
+
+        self._app.openapi = openapi
 
     def _add_health_routes(self) -> None:
         """Add health check endpoints for production monitoring."""

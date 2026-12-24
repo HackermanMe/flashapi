@@ -54,6 +54,10 @@ class FlashOperations:
     def register(self, schema, model_class: type) -> None:
         self._schemas.update({model_class: schema, schema.plural: schema, schema.name: schema})
 
+    @property
+    def audited(self) -> bool:
+        return self._audit is not None
+
     # -- reads -------------------------------------------------------------
 
     def find(self, entity, id, *, user=None) -> dict | None:
@@ -85,6 +89,7 @@ class FlashOperations:
 
     def create(self, entity, data: dict, *, user=None, set: dict | None = None) -> dict:
         schema, data = self._prepare(entity, data, user, set)
+        self._audit_ready(schema)
         item = self._access.storages[schema.plural].create(schema.plural, data)
         self._done("CREATE", schema, item, user)
         return Record(item, schema)
@@ -101,12 +106,8 @@ class FlashOperations:
         )
 
     def update(self, entity, id, data: dict, *, user=None, set: dict | None = None) -> dict:
-        schema, role = self._resolve(entity, user)
-        old = self._access.readable(user, role, schema, id, schema.lookup_field)
-        if old is None:
-            raise _not_found(schema)
-        data = {**self._access.writable_on_update(user, role, schema, filter_input(data, schema)), **(set or {})}
-        self._check(user, role, schema, data)
+        schema, old, data = self._prepare_update(entity, id, data, user, set)
+        self._audit_ready(schema)
         storage = self._access.storages[schema.plural]
         item = storage.update(schema.plural, id, data, lookup_field=schema.lookup_field) if data else old
         if item is None:
@@ -114,9 +115,14 @@ class FlashOperations:
         self._done("UPDATE", schema, item, user, old=old)
         return Record(item, schema)
 
+    def check_update(self, entity, id, data: dict, *, user=None, set: dict | None = None) -> dict:
+        """Everything update() checks, without writing. Returns the values that would be written."""
+        return self._prepare_update(entity, id, data, user, set)[2]
+
     def delete(self, entity, id, *, user=None) -> None:
         schema, role = self._resolve(entity, user)
         existing = self._access.readable(user, role, schema, id, schema.lookup_field)
+        self._audit_ready(schema)
         storage = self._access.storages[schema.plural]
         if existing is None or not storage.delete(
             schema.plural, id, soft=schema.soft_delete, lookup_field=schema.lookup_field,
@@ -243,12 +249,26 @@ class FlashOperations:
         self._check(user, role, schema, data, creating=True)
         return schema, data
 
+    def _prepare_update(self, entity, id, data: dict, user, set: dict | None):
+        schema, role = self._resolve(entity, user)
+        old = self._access.readable(user, role, schema, id, schema.lookup_field)
+        if old is None:
+            raise _not_found(schema)
+        data = {**self._access.writable_on_update(user, role, schema, filter_input(data, schema)), **(set or {})}
+        self._check(user, role, schema, data)
+        return schema, old, data
+
     def _check(self, user, role, schema, data: dict, *, creating: bool = False) -> None:
         refused = missing_fields(schema, data) if creating else []
         if refused:
             raise FlashAPIError("VALIDATION_FAILED", "Validation failed", details=refused)
         if not self._access.references_allowed(user, role, schema, data):
             raise FlashAPIError("UNKNOWN_REFERENCE", "Unknown reference")
+
+    def _audit_ready(self, schema) -> None:
+        """A write that could not be audited must fail before it changes anything."""
+        if self._audit and schema.audit:
+            self._audit.ready()
 
     def _done(self, action: str, schema, record: dict, user, old: dict | None = None) -> None:
         auth = self._access.auth

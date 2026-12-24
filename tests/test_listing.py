@@ -229,3 +229,8 @@ def test_annotations_written_as_text_are_understood():
         ok: "bool | None" = None
 
     assert [f.type for f in inspect_model(Late).fields[1:]] == [FieldType.INTEGER, FieldType.BOOLEAN]
+
+
+def test_the_built_in_storage_applies_the_defaults_of_the_model():
+    client = TestClient(FlashAPI([Model(Fruit)], database=":memory:").app)
+    assert client.post("/api/fruits", json={"name": "a"}).json()["data"]["team"] == ""

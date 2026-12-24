@@ -23,6 +23,7 @@ from flashapi.core.visibility import (
 from flashapi.docs.openapi import generate_openapi_schema, get_swagger_html
 from flashapi.features.health import get_health_check
 from flashapi.features.idempotency import Idempotency, IdempotencyStore
+from flashapi.features.mcp import MCP, McpServer
 from flashapi.inspectors import inspect_model
 from flashapi.storage.auto import AutoStorage
 from flashapi.storage.cached import CachedStorage
@@ -44,6 +45,7 @@ def register_models(
     database: str = "flashapi.db",
     docs: bool = True,
     formatter: Callable | None = None,
+    audit: bool = True,
     webhook_urls: list[str] | None = None,
     webhook_secret: str | None = None,
     rate_limit: int | None = None,
@@ -52,6 +54,7 @@ def register_models(
     trusted_origins: list[str] | None = None,
     idempotency: bool | IdempotencyStore = False,
     strict_filters: bool = True,
+    mcp: bool | MCP = False,
 ) -> FlashOperations:
     """Register models on an existing Flask app. Returns the operations to use them from your own code."""
     from flask import Blueprint
@@ -70,9 +73,11 @@ def register_models(
 
     # Audit
     audit_log = None
-    if auto_storage:
-        from flashapi.features.audit import AuditLog
-        audit_log = AuditLog(auto_storage._conn)
+    if audit:
+        from flashapi.features.audit import AuditLog, SQLAlchemyAuditLog
+        audit_log = (
+            SQLAlchemyAuditLog(engine) if engine is not None else AuditLog(auto_storage._conn, auto_storage.lock)
+        )
 
     # Webhooks
     webhook = None
@@ -142,6 +147,9 @@ def register_models(
     # Dashboard
     _add_dashboard_routes(blueprint, metrics, webhook, access)
 
+    if mcp:
+        _add_mcp_routes(blueprint, McpServer(mcp, access, operations))
+
     # WebSocket
     _add_websocket_route(app, base_path, auth_backend, trusted_origins)
 
@@ -162,6 +170,23 @@ def register_models(
     _add_error_handlers(app, base_path)
     app.register_blueprint(blueprint)
     return operations
+
+
+def _add_mcp_routes(blueprint, server: McpServer) -> None:
+    from flask import Response, request
+
+    def respond(reply):
+        return Response(reply.body, reply.status, reply.headers, content_type=reply.content_type)
+
+    @blueprint.route("/mcp", methods=["POST"], endpoint="flashapi_mcp")
+    def mcp_endpoint():
+        return respond(server.handle(request, request.get_data(), request.base_url))
+
+    @blueprint.route("/mcp/approvals", methods=["GET", "POST"], endpoint="flashapi_mcp_approvals")
+    def approvals():
+        if request.method == "POST":
+            return respond(server.approve(request, request.get_data(parse_form_data=False)))
+        return respond(server.show_approval(request, request.args.get("token", "")))
 
 
 def _add_websocket_route(app, base_path: str, auth_backend=None, origins=None) -> None:

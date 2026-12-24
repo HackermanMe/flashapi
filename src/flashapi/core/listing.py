@@ -36,11 +36,15 @@ class Query:
         return json.dumps(asdict(self), sort_keys=True, default=repr)
 
 
+def available_fields(schema: ModelSchema) -> set[str]:
+    """What a list can filter and sort on."""
+    return queryable_fields(schema) | {f.name for f in schema.fields if f.primary_key}
+
+
 def build_query(schema: ModelSchema, params: dict, *, scope: dict | None = None, only_deleted: bool = False,
                 page: int = 0, size: int | None = None) -> Query:
     """The query of a request. Raises FlashAPIError for a filter or a sort that names no visible field."""
-    searchable = queryable_fields(schema)
-    fields = searchable | {f.name for f in schema.fields if f.primary_key}
+    fields = available_fields(schema)
     filters, unknown = parse_filters(params, fields)
     sort = parse_sort(params.get("sort"))
     if schema.strict_filters:
@@ -52,7 +56,7 @@ def build_query(schema: ModelSchema, params: dict, *, scope: dict | None = None,
             raise FlashAPIError("UNSUPPORTED_SORT", f"Cannot sort on {sort[0]}. Available: {available}")
     text = {f.name for f in schema.fields if f.type in (FieldType.STRING, FieldType.TEXT)}
     return Query(
-        filters=filters, search=params.get("search") or None, search_fields=sorted(searchable & text),
+        filters=filters, search=params.get("search") or None, search_fields=sorted(queryable_fields(schema) & text),
         sort=sort if sort and sort[0] in fields else None, scope=scope or {}, only_deleted=only_deleted,
         offset=page * (size or 0), limit=size,
     )

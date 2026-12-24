@@ -22,6 +22,7 @@ from flashapi.core.visibility import (
 from flashapi.docs.openapi import generate_openapi_schema, get_swagger_html
 from flashapi.features.health import get_health_check
 from flashapi.features.idempotency import Idempotency, IdempotencyStore, guard_django_view
+from flashapi.features.mcp import MCP, McpServer
 from flashapi.inspectors import inspect_model
 from flashapi.storage.cached import CachedStorage
 from flashapi.storage.orm import DjangoORMStorage
@@ -40,6 +41,7 @@ def generate_urls(
     base_path: str = DEFAULT_BASE_PATH,
     docs: bool = True,
     formatter: Callable | None = None,
+    audit: bool = True,
     webhook_urls: list[str] | None = None,
     webhook_secret: str | None = None,
     rate_limit: int | None = None,
@@ -48,6 +50,7 @@ def generate_urls(
     trusted_origins: list[str] | None = None,
     idempotency: bool | IdempotencyStore = False,
     strict_filters: bool = True,
+    mcp: bool | MCP = False,
 ):
     """Generate Django URL patterns for the given models (spec v1 compliant)."""
     urlpatterns = []
@@ -71,16 +74,11 @@ def generate_urls(
     from flashapi.features.dashboard import MetricsCollector
     metrics = MetricsCollector()
 
-    # Audit (in-memory SQLite for Django adapter)
+    # Audit
     audit_log = None
-    try:
-        import sqlite3
-        conn = sqlite3.connect(":memory:", check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        from flashapi.features.audit import AuditLog
-        audit_log = AuditLog(conn)
-    except Exception:
-        pass
+    if audit:
+        from flashapi.features.audit import DjangoAuditLog
+        audit_log = DjangoAuditLog()
 
     operations = FlashOperations(access, audit=audit_log, webhook=webhook, metrics=metrics)
     global _OPERATIONS
@@ -121,6 +119,9 @@ def generate_urls(
     # Dashboard
     urlpatterns.extend(_create_dashboard_views(metrics, webhook, access))
 
+    if mcp:
+        urlpatterns.extend(_create_mcp_views(McpServer(mcp, access, operations)))
+
     # Rate limiting middleware class (user must add to MIDDLEWARE)
     if rate_limiter:
         _register_rate_limit_middleware(rate_limiter)
@@ -134,6 +135,35 @@ def generate_urls(
     urlpatterns.extend(_create_health_views())
 
     return urlpatterns
+
+
+def _create_mcp_views(server: McpServer):
+    from django.http import HttpResponse
+    from django.urls import path
+    from django.views.decorators.csrf import csrf_exempt
+
+    def respond(reply):
+        return HttpResponse(reply.body, status=reply.status, content_type=reply.content_type, headers=reply.headers)
+
+    def mcp_view(request):
+        if request.method != "POST":
+            response = _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
+            response["Allow"] = "POST"
+            return response
+        return respond(server.handle(request, request.body, request.build_absolute_uri(request.path)))
+
+    # the token is the proof of what is approved, and the origin of the request is checked
+    def approvals_view(request):
+        if request.method == "POST":
+            return respond(server.approve(request, request.body))
+        return respond(server.show_approval(request, request.GET.get("token", "")))
+
+    # with and without the last slash: a POST cannot be redirected
+    return [
+        path(f"{route}{slash}", csrf_exempt(view), name=f"flashapi_{name}{'_slash' * bool(slash)}")
+        for route, view, name in (("mcp", mcp_view, "mcp"), ("mcp/approvals", approvals_view, "mcp_approvals"))
+        for slash in ("", "/")
+    ]
 
 
 def _create_api_root_view(schemas: list[ModelSchema], docs: bool):

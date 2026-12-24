@@ -256,6 +256,7 @@ async def checkout(request: Request):
 | `ops.update(Model, id, data, user=, set=)` | the updated record |
 | `ops.delete(Model, id, user=)` / `ops.restore(Model, id, user=)` | nothing |
 | `ops.history(Model, id, user=)` | the audit entries |
+| `ops.check_create(Model, data, user=)`, `ops.check_update(Model, id, data, user=)` | the same refusals as the write, and nothing is written |
 
 - **Who is the caller.** Pass `user=` on a route: the model's tenant or owner scope applies, and the audit trail names the user. Leave it out in a job: nothing is restricted.
 - **Permissions are yours.** `FlashOperations` does not check `access=`. On a route, decide who may call it.
@@ -433,14 +434,14 @@ async def add_to_cart(request: Request):
     quantity = body.get("quantity", 1)
 
     # Verify product exists and has stock
-    product = flash._storage.get("products", product_id)
+    product = flash.operations.find("products", product_id)
     if not product:
         raise HTTPException(404, "Product not found")
     if not product.get("in_stock"):
         raise HTTPException(400, "Product out of stock")
 
     # Add to cart (your logic)
-    cart_item = flash._storage.create("cartitems", {
+    cart_item = flash.operations.create("cartitems", {
         "cart_id": body["cart_id"],
         "product_id": product_id,
         "quantity": quantity,
@@ -455,8 +456,7 @@ async def checkout(request: Request):
     cart_id = body["cart_id"]
 
     # Get all items in cart
-    all_items = flash._storage.list_all("cartitems")
-    cart_items = [i for i in all_items if i["cart_id"] == cart_id]
+    cart_items = flash.operations.list("cartitems", filters={"cart_id": cart_id}, size=100).items
 
     if not cart_items:
         raise HTTPException(400, "Cart is empty")
@@ -464,11 +464,11 @@ async def checkout(request: Request):
     # Calculate total
     total = 0
     for item in cart_items:
-        product = flash._storage.get("products", item["product_id"])
+        product = flash.operations.find("products", item["product_id"])
         total += product["price"] * item["quantity"]
 
     # Create order
-    order = flash._storage.create("orders", {
+    order = flash.operations.create("orders", {
         "customer_id": body["customer_id"],
         "total": total,
         "status": "confirmed",
@@ -476,7 +476,7 @@ async def checkout(request: Request):
 
     # Clear cart
     for item in cart_items:
-        flash._storage.delete("cartitems", item["id"])
+        flash.operations.delete("cartitems", item["id"])
 
     return {"order_id": order["id"], "total": total, "status": "confirmed"}
 
@@ -484,7 +484,7 @@ async def checkout(request: Request):
 @app.get("/reports/bestsellers", tags=["Reports"])
 async def bestsellers():
     # Custom aggregation logic
-    orders = flash._storage.list_all("orders")
+    orders = flash.operations.list("orders", sort="total,desc", size=100).items
     # ... your analytics logic ...
     return {"top_products": [...]}
 ```

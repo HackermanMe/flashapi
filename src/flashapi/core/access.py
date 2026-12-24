@@ -83,14 +83,21 @@ class Access:
         if user is None:
             return None, "public", 401
         role = self.auth.get_role(user)
+        return user, role, None if self._holds(user, role, schema, operation) else 403
+
+    def _holds(self, user, role: str, schema: ModelSchema, operation: str) -> bool:
         try:
             permissions = set(self.auth.get_permissions(user))
         except Exception:
             logging.getLogger("flashapi").exception("get_permissions failed: access denied")
-            return user, role, 403
-        if not check_access(role, schema.access, operation, permissions) or self.scope(user, role, schema) is None:
-            return user, role, 403
-        return user, role, None
+            return False
+        return check_access(role, schema.access, operation, permissions) and self.scope(user, role, schema) is not None
+
+    def may(self, user, schema: ModelSchema, operation: str) -> bool:
+        """Whether a caller already identified (None: nobody) is allowed an operation."""
+        if self.auth is None or (not schema.scope and _is_public(schema.access, operation)):
+            return True
+        return user is not None and self._holds(user, self.auth.get_role(user), schema, operation)
 
     def _forged(self, request) -> bool:
         """A write that carries cookies and comes from another site: CSRF."""
@@ -174,7 +181,7 @@ class Access:
         # A record deleted for good has no tenant any more: only unrestricted users see its history
         if scope is None or (scope and (record is None or not _matches(record, scope))):
             return None
-        entity_id = item_id if record is None else record.get("id", item_id)
+        entity_id = item_id if record is None else record.get(schema.key, item_id)
         entries = audit.get_history(schema.name, entity_id)
         for entry in entries:
             if entry.get("changes"):
@@ -184,7 +191,7 @@ class Access:
     def event(self, schema: ModelSchema, action: str, record: dict) -> dict:
         """The data of a real-time event, and who may receive it."""
         if action in ("DELETE", "RESTORE"):
-            data = {"id": str(record.get("id", ""))}
+            data = {"id": str(record.get(schema.key, ""))}
         else:
             data = filter_response(record, schema)
 
