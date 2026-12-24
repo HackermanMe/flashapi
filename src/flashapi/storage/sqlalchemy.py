@@ -1,14 +1,30 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timezone
+from enum import Enum
 from typing import Any
 
 from flashapi.core.listing import beyond_reach
+from flashapi.core.problem import FlashAPIError
 from flashapi.core.schema import FieldType
 from flashapi.features.filtering import Untranslatable, typed, typed_scope
 from flashapi.storage.base import Storage
 
 SOFT_DELETE_FIELD = "deleted_at"
+
+
+def _choice(name: str, value: Any, column) -> Any:
+    """One of the choices of an Enum column, by value as it is read, or by name. SQLite would store
+    any other text, and no list could be read after that."""
+    if isinstance(value, Enum):
+        return value
+    members = list(column.enum_class or [])
+    found = next((m for m in members if m.value == value), None)
+    if found is not None or value in column.enums:
+        return value if found is None else found
+    choices = ", ".join(str(m.value) for m in members) or ", ".join(column.enums)
+    message = f"{name} must be one of: {choices}"
+    raise FlashAPIError("VALIDATION_FAILED", message, details=[{"field": name, "message": message}])
 
 
 class SQLAlchemyStorage(Storage):
@@ -25,6 +41,7 @@ class SQLAlchemyStorage(Storage):
     def _coerce_values(self, data: dict[str, Any]) -> dict[str, Any]:
         """Convert string values to proper Python types based on column definitions."""
         from sqlalchemy import Boolean, Date, DateTime, Time
+        from sqlalchemy import Enum as EnumColumn
 
         coerced = {}
         for key, value in data.items():
@@ -37,7 +54,9 @@ class SQLAlchemyStorage(Storage):
                 coerced[key] = value
                 continue
 
-            if isinstance(col_type, DateTime) and isinstance(value, str):
+            if isinstance(col_type, EnumColumn):
+                coerced[key] = _choice(key, value, col_type)
+            elif isinstance(col_type, DateTime) and isinstance(value, str):
                 coerced[key] = datetime.fromisoformat(value)
             elif isinstance(col_type, Date) and isinstance(value, str):
                 coerced[key] = date.fromisoformat(value)
@@ -271,10 +290,11 @@ class SQLAlchemyStorage(Storage):
         return data
 
     def _serialize_value(self, value) -> Any:
-        import uuid as uuid_mod
         from datetime import date, datetime, time
         from decimal import Decimal
 
+        if isinstance(value, Enum):
+            value = value.value
         if value is None:
             return None
         if isinstance(value, (str, int, float, bool)):
@@ -287,6 +307,6 @@ class SQLAlchemyStorage(Storage):
             return value.isoformat()
         if isinstance(value, time):
             return value.isoformat()
-        if isinstance(value, uuid_mod.UUID):
-            return str(value)
+        if isinstance(value, (dict, list)):
+            return value  # a JSON or an array column
         return str(value)

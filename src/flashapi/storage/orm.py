@@ -205,7 +205,6 @@ class DjangoORMStorage(Storage):
         return data
 
     def _serialize_value(self, value) -> Any:
-        import uuid
         from datetime import date, datetime, time
         from decimal import Decimal
 
@@ -221,8 +220,8 @@ class DjangoORMStorage(Storage):
             return value.isoformat()
         if isinstance(value, time):
             return value.isoformat()
-        if isinstance(value, uuid.UUID):
-            return str(value)
+        if isinstance(value, (dict, list)):
+            return value  # a JSON or an array field
         if hasattr(value, "field") and hasattr(value, "name"):
             try:
                 return value.name or None

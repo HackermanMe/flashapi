@@ -15,11 +15,7 @@ from flashapi.core.problem import MEDIA_TYPE, problem
 from flashapi.core.relations import find_expandable_fields, resolve_relations
 from flashapi.core.response import create_item_response, create_list_response
 from flashapi.core.schema import Model, ModelSchema
-from flashapi.core.visibility import (
-    export_fields,
-    filter_response,
-    select_fields,
-)
+from flashapi.core.visibility import filter_response, select_fields
 from flashapi.docs.openapi import generate_openapi_schema, get_swagger_html
 from flashapi.features.health import get_health_check
 from flashapi.features.idempotency import Idempotency, IdempotencyStore
@@ -722,37 +718,22 @@ def _create_flask_routes(
             return current_app.response_class(body, status=status, mimetype=content_type)
 
     if "list" in schema.permissions:
-        from flashapi.features.export import CONTENT_TYPES, EXPORTERS
+        from flashapi.features.export import export
 
         @blueprint.route(f"/{table}/export", methods=["GET"], endpoint=f"{table}_export")
-        def export_items(_table=table, _schema=model_schema):
+        def export_items(_schema=model_schema):
             from flask import Response as FlaskResponse
 
             user, role, err = _check_auth("export")
             if err:
                 return err
 
-            fmt = request.args.get("format", "csv").lower()
-            if fmt not in EXPORTERS:
-                return _problem(f"Unsupported format: {fmt}. Use csv, xlsx, or pdf", 400, "FORMAT_UNAVAILABLE")
             items, _ = answer(access, schema, user, role, request.args.to_dict())
-
-            all_fields = sorted(export_fields(_schema))
-            requested = request.args.get("fields", "")
-            if requested:
-                fields = [f for f in requested.split(",") if f in all_fields]
-                if not fields:
-                    return _problem(f"No valid fields. Available: {', '.join(all_fields)}", 400, "INVALID_PARAMETER")
-            else:
-                fields = all_fields
-            try:
-                content = EXPORTERS[fmt](items, fields)
-            except ImportError as e:
-                return _problem(str(e), 400, "FORMAT_UNAVAILABLE")
+            content, media_type, filename = export(_schema, items, request.args)
             return FlaskResponse(
                 content,
-                mimetype=CONTENT_TYPES[fmt],
-                headers={"Content-Disposition": f'attachment; filename="{_table}.{fmt}"'},
+                mimetype=media_type,
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
             )
 
 

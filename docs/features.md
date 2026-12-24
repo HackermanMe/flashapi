@@ -381,27 +381,27 @@ The filters, the search and the sort of the list apply to the export too:
 GET /api/products/export?format=csv&price.gte=100&sort=name,asc
 ```
 
-### Sélectionner les champs
+### Choosing the columns
 
-Le paramètre `fields` permet de choisir quels champs exporter (séparés par des virgules) :
+`fields` picks the columns, in the order given:
 
 ```
 GET /api/enseignants/export?format=xlsx&fields=nom,prenom,email,telephone
 ```
 
-Si `fields` est omis, tous les champs exportables sont inclus. Si aucun des champs demandés n'est valide, une erreur 400 est retournée avec la liste des champs disponibles.
+Without `fields`, every exportable field is there, in the order of the model. Names that cannot be exported are ignored, and when none is left the answer is a 400 with the available ones.
 
 ### Formats
 
-| Format | Content-Type | Dépendance | Notes |
+| Format | Content-Type | Needs | Notes |
 |--------|-------------|------------|-------|
-| `csv` | `text/csv` | Aucune | UTF-8 BOM + séparateur `;` (compatible Excel) |
-| `xlsx` | `application/vnd.openxmlformats...` | `pip install openpyxl` | Auto-width, header stylé, filtre auto |
-| `pdf` | `application/pdf` | `pip install reportlab` | Paysage, tableau paginé, lignes alternées |
+| `csv` | `text/csv` | Nothing | UTF-8 with a mark for Excel, separated by `;`. JSON fields are JSON |
+| `xlsx` | `application/vnd.openxmlformats...` | `pip install openpyxl` | Numbers, booleans and dates are typed, so that they sort and filter. Dates with a time zone are in UTC. A text is cut at 32,767 characters, the limit of a cell |
+| `pdf` | `application/pdf` | `pip install reportlab` | Landscape, long texts wrap, pages are numbered. The standard PDF fonts only cover Western European characters: use XLSX for other scripts |
 
 Returns binary file with `Content-Disposition: attachment` header.
 
-Si la dépendance n'est pas installée, FlashAPI retourne une **400** avec le message d'installation (pas une 500).
+Without the dependency, the answer is a **400** `FORMAT_UNAVAILABLE` that says what to install.
 
 ---
 

@@ -290,7 +290,13 @@ def _build_paths(schema: ModelSchema, trailing_slash: bool = False) -> dict:
                 "tags": [tag],
                 "summary": f"Export {table}",
                 "parameters": [
-                    {"name": "format", "in": "query", "schema": {"type": "string", "default": "csv"}},
+                    {"name": "format", "in": "query",
+                     "schema": {"type": "string", "enum": ["csv", "xlsx", "pdf"], "default": "csv"}},
+                    {"name": "fields", "in": "query", "schema": {"type": "string"},
+                     "description": "Columns to export, comma-separated, in that order"},
+                    {"name": "search", "in": "query", "schema": {"type": "string"},
+                     "description": "Same as in the list, like the filters and the sort"},
+                    {"name": "sort", "in": "query", "schema": {"type": "string"}, "description": "field,asc or field,desc"},
                 ],
                 "responses": {
                     "200": {"description": "Export file"},

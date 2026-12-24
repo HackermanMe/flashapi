@@ -13,6 +13,7 @@ from typing import Any
 from flashapi.core.operations import FlashAPIError
 from flashapi.core.schema import FieldType, ModelSchema
 from flashapi.core.visibility import writable_fields
+from flashapi.features.export import looks_like_formula
 from flashapi.features.filtering import UNREADABLE
 
 MODES = ("all", "partial")
@@ -40,7 +41,7 @@ def template(schema: ModelSchema, fmt: str) -> tuple[bytes, str]:
     from flashapi.features.export import CONTENT_TYPES, EXPORTERS
 
     if fmt not in ("csv", "xlsx"):
-        raise ImportRefused("FORMAT_UNAVAILABLE", f"Unsupported format: {fmt}. Use csv or xlsx")
+        raise ImportRefused("INVALID_PARAMETER", f"Unsupported format: {fmt}. Use csv or xlsx")
     try:
         return EXPORTERS[fmt]([], [f.name for f in columns(schema)]), CONTENT_TYPES[fmt]
     except ImportError as e:
@@ -67,7 +68,9 @@ def _table(raw: bytes, filename: str) -> list[list[Any]]:
         raise ImportRefused("FILE_NOT_UTF8", "The file must be encoded in UTF-8") from e
     head = text.split("\n", 1)[0]
     separator = max((",", ";", "\t"), key=head.count)
-    return list(csv.reader(io.StringIO(text, newline=""), delimiter=separator))
+    rows = csv.reader(io.StringIO(text, newline=""), delimiter=separator)
+    # exports put a quote before text that looks like a formula: take it off
+    return [[cell[1:] if cell.startswith("'") and looks_like_formula(cell) else cell for cell in row] for row in rows]
 
 
 def _blank(cell: Any) -> bool:
@@ -236,6 +239,8 @@ def _refusals(ops, schema, user, number: int, data: dict) -> list[dict]:
 
 
 def _storage_code(error: Exception) -> str:
+    if isinstance(error, FlashAPIError):
+        return error.code
     return "DUPLICATE_VALUE" if "unique" in str(error).lower() or "integrity" in type(error).__name__.lower() else "INTERNAL_ERROR"
 
 

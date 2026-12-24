@@ -14,11 +14,7 @@ from flashapi.core.operations import FlashAPIError, FlashOperations
 from flashapi.core.problem import MEDIA_TYPE, problem
 from flashapi.core.response import create_item_response, create_list_response
 from flashapi.core.schema import Model, ModelSchema
-from flashapi.core.visibility import (
-    export_fields,
-    filter_response,
-    select_fields,
-)
+from flashapi.core.visibility import filter_response, select_fields
 from flashapi.docs.openapi import generate_openapi_schema, get_swagger_html
 from flashapi.features.health import get_health_check
 from flashapi.features.idempotency import Idempotency, IdempotencyStore, guard_django_view
@@ -645,10 +641,10 @@ def _create_django_views(
 
     # --- Export ---
     if "list" in schema.permissions:
-        from flashapi.features.export import CONTENT_TYPES, EXPORTERS
+        from flashapi.features.export import export
 
         @_problems
-        def export_view(request, _table=table, _schema=schema):
+        def export_view(request, _schema=schema):
             if request.method != "GET":
                 return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
 
@@ -656,25 +652,10 @@ def _create_django_views(
             if err:
                 return err
 
-            fmt = request.GET.get("format", "csv").lower()
-            if fmt not in EXPORTERS:
-                return _problem(request, f"Unsupported format: {fmt}. Use csv, xlsx, or pdf", 400, "FORMAT_UNAVAILABLE")
             items, _ = answer(access, _schema, user, role, request.GET.dict())
-
-            all_fields = sorted(export_fields(_schema))
-            requested = request.GET.get("fields", "")
-            if requested:
-                fields = [f for f in requested.split(",") if f in all_fields]
-                if not fields:
-                    return _problem(request, f"No valid fields. Available: {', '.join(all_fields)}", 400, "INVALID_PARAMETER")
-            else:
-                fields = all_fields
-            try:
-                content = EXPORTERS[fmt](items, fields)
-            except ImportError as e:
-                return _problem(request, str(e), 400, "FORMAT_UNAVAILABLE")
-            response = HttpResponse(content, content_type=CONTENT_TYPES[fmt])
-            response["Content-Disposition"] = f'attachment; filename="{_table}.{fmt}"'
+            content, media_type, filename = export(_schema, items, request.GET)
+            response = HttpResponse(content, content_type=media_type)
+            response["Content-Disposition"] = f'attachment; filename="{filename}"'
             return response
 
         patterns.append(path(f"{table}/export/", export_view, name=f"{table}_export"))

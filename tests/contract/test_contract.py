@@ -1,6 +1,7 @@
 """The cases shared with the Java server and the TypeScript client, on the three frameworks."""
 
 import json
+import re
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -67,12 +68,19 @@ class Gadget(models.Model):
         app_label = "contract"
 
 
+def _body(content: bytes):
+    if not content:
+        return None
+    text = content.decode("utf-8-sig")
+    return json.loads(text) if text.startswith("{") else text
+
+
 def _fastapi():
     client = TestClient(FlashAPI([_pydantic()], database=":memory:", mcp=SERVER).app)
 
     def send(method, url, body=None):
         r = client.request(method, url, content=body, headers={"Content-Type": "application/json"})
-        return r.status_code, r.json() if r.content else None
+        return r.status_code, _body(r.content)
     yield send
 
 
@@ -84,7 +92,7 @@ def _flask():
 
     def send(method, url, body=None):
         r = app.test_client().open(url, method=method, data=body, headers={"Content-Type": "application/json"})
-        return r.status_code, r.get_json(force=True) if r.data else None
+        return r.status_code, _body(r.data)
     yield send
 
 
@@ -101,7 +109,7 @@ def _django():
             address += "/"
         r = Client(raise_request_exception=False).generic(
             method, address + ("?" + query if query else ""), body or "", content_type="application/json")
-        return r.status_code, json.loads(r.content) if r.content else None
+        return r.status_code, _body(r.content)
     with override_settings(ROOT_URLCONF=__name__):
         yield send
     clear_url_caches()
@@ -140,6 +148,19 @@ def test_lists(server, case):
 def test_refused(server, case):
     address = "/api/gadgets" + (f"/{case['id']}" if "id" in case else "")
     status, answer = server("GET", f"{address}?{urlencode(case['query'])}")
+    assert (status, answer["code"]) == (case["status"], case["code"])
+
+
+@_each("exports")
+def test_exports(server, case):
+    """Servers may separate with a comma or a semicolon: the header tells which."""
+    status, answer = server("GET", "/api/gadgets/export?" + urlencode(case["query"]))
+    assert (status, [re.split("[,;]", line) for line in answer.splitlines()]) == (200, case["rows"])
+
+
+@_each("refusedExports")
+def test_refused_exports(server, case):
+    status, answer = server("GET", "/api/gadgets/export?" + urlencode(case["query"]))
     assert (status, answer["code"]) == (case["status"], case["code"])
 
 
