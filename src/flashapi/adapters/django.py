@@ -4,12 +4,14 @@ from typing import TYPE_CHECKING
 
 from flashapi.core import importing
 from flashapi.core.access import MAX_BULK_ITEMS, Access
+from flashapi.core.bulk import bulk
 from flashapi.core.custom_routes import (
     CustomRoute,
     custom_routes_to_openapi_paths,
     discover_django_views,
 )
 from flashapi.core.describe import describe as describe_for
+from flashapi.core.hooks import Hooks
 from flashapi.core.listing import answer
 from flashapi.core.operations import FlashAPIError, FlashOperations
 from flashapi.core.problem import MEDIA_TYPE, problem
@@ -49,6 +51,7 @@ def generate_urls(
     strict_filters: bool = True,
     mcp: bool | MCP = False,
     describe: bool = True,
+    hooks: Hooks | None = None,
 ):
     """Generate Django URL patterns for the given models (spec v1 compliant)."""
     urlpatterns = []
@@ -117,6 +120,7 @@ def generate_urls(
     # Dashboard
     urlpatterns.extend(_create_dashboard_views(metrics, webhook, access))
 
+    operations.use(hooks)
     if mcp:
         urlpatterns.extend(_create_mcp_views(McpServer(mcp, access, operations)))
     if describe and "describe" not in access.schemas:
@@ -448,14 +452,14 @@ def _create_django_views(
 
         patterns.append(path(f"{table}/", csrf_exempt(collection_view), name=f"{table}_collection"))
 
-    # --- Bulk create ---
-    if "create" in schema.permissions:
+    # --- Bulk ---
+    if set(schema.permissions) & {"create", "update", "delete"}:
 
-        def bulk_create_view(request, _table=table, _schema=schema):
-            if request.method != "POST":
+        def bulk_view(request, _schema=schema):
+            action = {"POST": "create", "PUT": "update", "DELETE": "delete"}.get(request.method)
+            if action not in _schema.permissions:
                 return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
-
-            user, _, err = _check_auth(request, "create")
+            user, _, err = _check_auth(request, action)
             if err:
                 return err
 
@@ -467,151 +471,7 @@ def _create_django_views(
                 return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many(request)
-
-            succeeded = 0
-            failed = 0
-            results = []
-            for item_data in body:
-                try:
-                    results.append(filter_response(operations.create(_schema.name, item_data, user=user), _schema))
-                    succeeded += 1
-                except Exception:
-                    failed += 1
-            return JsonResponse({
-                "data": results,
-                "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
-            }, status=201)
-
-        def bulk_view(request, _table=table, _schema=schema, _lf=lookup_field):
-            if request.method == "POST":
-                return bulk_create_view(request)
-            if request.method == "PUT":
-                user, _, err = _check_auth(request, "update")
-                if err:
-                    return err
-
-                try:
-                    body = json.loads(request.body)
-                except (json.JSONDecodeError, ValueError):
-                    return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
-                if not isinstance(body, list):
-                    return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
-                if len(body) > MAX_BULK_ITEMS:
-                    return _too_many(request)
-
-                succeeded = 0
-                failed = 0
-                results = []
-                for item_data in body:
-                    try:
-                        item_id = item_data.get(_lf)
-                        if item_id is None:
-                            failed += 1
-                            continue
-                        data = {k: v for k, v in item_data.items() if k != _lf}
-                        results.append(filter_response(operations.update(_schema.name, item_id, data, user=user), _schema))
-                        succeeded += 1
-                    except Exception:
-                        failed += 1
-                return JsonResponse({
-                    "data": results,
-                    "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
-                }, status=200)
-
-            if request.method == "DELETE":
-                user, _, err = _check_auth(request, "delete")
-                if err:
-                    return err
-
-                try:
-                    body = json.loads(request.body)
-                except (json.JSONDecodeError, ValueError):
-                    return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
-                if not isinstance(body, list):
-                    return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
-                if len(body) > MAX_BULK_ITEMS:
-                    return _too_many(request)
-
-                succeeded = 0
-                failed = 0
-                for item_id in body:
-                    try:
-                        operations.delete(_schema.name, item_id, user=user)
-                        succeeded += 1
-                    except Exception:
-                        failed += 1
-                return JsonResponse({
-                    "data": [],
-                    "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
-                }, status=200)
-
-            return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
-
-        patterns.append(path(f"{table}/bulk/", csrf_exempt(bulk_view), name=f"{table}_bulk"))
-
-    elif "update" in schema.permissions or "delete" in schema.permissions:
-        def bulk_view(request, _table=table, _schema=schema, _lf=lookup_field):
-            if request.method == "PUT" and "update" in schema.permissions:
-                user, _, err = _check_auth(request, "update")
-                if err:
-                    return err
-
-                try:
-                    body = json.loads(request.body)
-                except (json.JSONDecodeError, ValueError):
-                    return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
-                if not isinstance(body, list):
-                    return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
-                if len(body) > MAX_BULK_ITEMS:
-                    return _too_many(request)
-
-                succeeded = 0
-                failed = 0
-                results = []
-                for item_data in body:
-                    try:
-                        item_id = item_data.get(_lf)
-                        if item_id is None:
-                            failed += 1
-                            continue
-                        data = {k: v for k, v in item_data.items() if k != _lf}
-                        results.append(filter_response(operations.update(_schema.name, item_id, data, user=user), _schema))
-                        succeeded += 1
-                    except Exception:
-                        failed += 1
-                return JsonResponse({
-                    "data": results,
-                    "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
-                }, status=200)
-
-            if request.method == "DELETE" and "delete" in schema.permissions:
-                user, _, err = _check_auth(request, "delete")
-                if err:
-                    return err
-
-                try:
-                    body = json.loads(request.body)
-                except (json.JSONDecodeError, ValueError):
-                    return _problem(request, "Invalid JSON body", 400, "MALFORMED_BODY")
-                if not isinstance(body, list):
-                    return _problem(request, "Request body must be a JSON array", 400, "LIST_EXPECTED")
-                if len(body) > MAX_BULK_ITEMS:
-                    return _too_many(request)
-
-                succeeded = 0
-                failed = 0
-                for item_id in body:
-                    try:
-                        operations.delete(_schema.name, item_id, user=user)
-                        succeeded += 1
-                    except Exception:
-                        failed += 1
-                return JsonResponse({
-                    "data": [],
-                    "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
-                }, status=200)
-
-            return _problem(request, "Method not allowed", 405, "OPERATION_NOT_ALLOWED")
+            return JsonResponse(bulk(operations, _schema, action, body, user), status=201 if action == "create" else 200)
 
         patterns.append(path(f"{table}/bulk/", csrf_exempt(bulk_view), name=f"{table}_bulk"))
 

@@ -11,7 +11,7 @@ from datetime import date, datetime, time
 from typing import Any
 
 from flashapi.core.constraints import broken
-from flashapi.core.operations import FlashAPIError
+from flashapi.core.problem import FlashAPIError, explain
 from flashapi.core.schema import FieldType, ModelSchema
 from flashapi.core.visibility import writable_fields
 from flashapi.features.export import looks_like_formula
@@ -191,7 +191,9 @@ def run(ops, schema: ModelSchema, user, raw: bytes | None, filename: str, *,
         try:
             created.append(ops.create(schema.name, data, user=user))
         except Exception as e:  # a refusal the checks could not foresee, e.g. a unique key
-            errors.append({"row": number, "code": _storage_code(e), "message": "The record could not be stored"})
+            refused = explain(e)
+            named = refused.extra.get("details") or [{"message": refused.message}]
+            errors += [{"row": number, **({"column": d["field"]} if "field" in d else {}), "code": refused.code, "message": d["message"]} for d in named]
             if mode == "all":
                 for record in created:
                     ops.discard(schema.name, record)
@@ -225,12 +227,6 @@ def _refusals(ops, schema, user, number: int, data: dict) -> list[dict]:
             return [{"row": number, "column": d["field"], "code": "VALIDATION_FAILED", "message": d["message"]} for d in details]
         return [{"row": number, "code": "VALIDATION_FAILED" if e.code == "VALIDATION_FAILED" else "INVALID_VALUE", "message": e.message}]
     return []
-
-
-def _storage_code(error: Exception) -> str:
-    if isinstance(error, FlashAPIError):
-        return error.code
-    return "DUPLICATE_VALUE" if "unique" in str(error).lower() or "integrity" in type(error).__name__.lower() else "INTERNAL_ERROR"
 
 
 def report_csv(report: dict) -> bytes:

@@ -4,12 +4,14 @@ from typing import TYPE_CHECKING
 
 from flashapi.core import importing
 from flashapi.core.access import MAX_BULK_ITEMS, Access, same_origin
+from flashapi.core.bulk import bulk
 from flashapi.core.custom_routes import (
     CustomRoute,
     custom_routes_to_openapi_paths,
     discover_flask_views,
 )
 from flashapi.core.describe import describe as describe_for
+from flashapi.core.hooks import Hooks
 from flashapi.core.listing import answer
 from flashapi.core.operations import FlashAPIError, FlashOperations
 from flashapi.core.problem import MEDIA_TYPE, problem
@@ -53,6 +55,7 @@ def register_models(
     strict_filters: bool = True,
     mcp: bool | MCP = False,
     describe: bool = True,
+    hooks: Hooks | None = None,
 ) -> FlashOperations:
     """Register models on an existing Flask app. Returns the operations to use them from your own code."""
     from flask import Blueprint
@@ -145,6 +148,7 @@ def register_models(
     # Dashboard
     _add_dashboard_routes(blueprint, metrics, webhook, access)
 
+    operations.use(hooks)
     if mcp:
         _add_mcp_routes(blueprint, McpServer(mcp, access, operations))
     if describe and "describe" not in access.schemas:
@@ -628,19 +632,7 @@ def _create_flask_routes(
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many()
 
-            succeeded = 0
-            failed = 0
-            results = []
-            for item_data in body:
-                try:
-                    results.append(filter_response(operations.create(_schema.name, item_data, user=user), _schema))
-                    succeeded += 1
-                except Exception:
-                    failed += 1
-            return jsonify({
-                "data": results,
-                "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
-            }), 201
+            return jsonify(bulk(operations, _schema, "create", body, user)), 201
 
     if "update" in schema.permissions:
         @blueprint.route(f"/{table}/bulk", methods=["PUT"], endpoint=f"{table}_bulk_update")
@@ -655,24 +647,7 @@ def _create_flask_routes(
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many()
 
-            succeeded = 0
-            failed = 0
-            results = []
-            for item_data in body:
-                try:
-                    item_id = item_data.get(_lf)
-                    if item_id is None:
-                        failed += 1
-                        continue
-                    data = {k: v for k, v in item_data.items() if k != _lf}
-                    results.append(filter_response(operations.update(_schema.name, item_id, data, user=user), _schema))
-                    succeeded += 1
-                except Exception:
-                    failed += 1
-            return jsonify({
-                "data": results,
-                "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
-            }), 200
+            return jsonify(bulk(operations, _schema, "update", body, user)), 200
 
     if "delete" in schema.permissions:
         @blueprint.route(f"/{table}/bulk", methods=["DELETE"], endpoint=f"{table}_bulk_delete")
@@ -687,18 +662,7 @@ def _create_flask_routes(
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many()
 
-            succeeded = 0
-            failed = 0
-            for item_id in body:
-                try:
-                    operations.delete(_schema.name, item_id, user=user)
-                    succeeded += 1
-                except Exception:
-                    failed += 1
-            return jsonify({
-                "data": [],
-                "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
-            }), 200
+            return jsonify(bulk(operations, _schema, "delete", body, user)), 200
 
     if schema.importable and "create" in schema.permissions:
 

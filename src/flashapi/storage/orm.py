@@ -25,8 +25,15 @@ class DjangoORMStorage(Storage):
         except Exception:
             return False
 
+    def _savepoint(self):
+        """With ATOMIC_REQUESTS, a refused write must not spoil the transaction of the request."""
+        from django.db import router, transaction
+
+        return transaction.atomic(using=router.db_for_write(self._model))
+
     def create(self, table: str, data: dict[str, Any]) -> dict[str, Any]:
-        instance = self._model.objects.create(**data)
+        with self._savepoint():
+            instance = self._model.objects.create(**data)
         return self._to_dict(instance)
 
     def _get_instance(self, item_id, lookup_field="id"):
@@ -162,7 +169,8 @@ class DjangoORMStorage(Storage):
 
         for key, value in data.items():
             setattr(instance, key, value)
-        instance.save()
+        with self._savepoint():
+            instance.save()
         return self._to_dict(instance)
 
     def delete(self, table: str, item_id: int | str, *, soft: bool = True, lookup_field: str = "id") -> bool:
@@ -175,7 +183,8 @@ class DjangoORMStorage(Storage):
             setattr(instance, SOFT_DELETE_FIELD, datetime.now(timezone.utc))
             instance.save()
         else:
-            instance.delete()
+            with self._savepoint():
+                instance.delete()
         return True
 
     def restore(self, table: str, item_id: int | str, *, lookup_field: str = "id") -> bool:

@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from flask import Flask
 
-from flashapi import Model
+from flashapi import FlashAPIError, Model
 from flashapi.fastapi import FlashAPI
 from flashapi.features.auth import AuthBackend
 from flashapi.flask import register_models
@@ -223,7 +223,7 @@ class FlakyOps:
 
     def create(self, entity, data, **kw):
         if len(self.created) == 1:
-            raise RuntimeError("UNIQUE constraint failed: items.name")
+            raise FlashAPIError("DUPLICATE_VALUE", "This value already exists")  # as FlashOperations does
         self.created.append(data)
         return data
 

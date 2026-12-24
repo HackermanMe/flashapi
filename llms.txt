@@ -26,6 +26,7 @@ Facts that are easy to get wrong:
 - Lists answer `{"data": [...], "meta": {"page", "size", "totalElements", "totalPages"}}`, a record `{"data": {...}}`, an error is `application/problem+json` with a stable `code`.
 - Without `auth_backend=` everything is public. Access is set per model: `Model(Order, access="authenticated", scope="owner", owner_field="user_id")`.
 - In your own code, write with `flash.operations.create("products", {...}, user=user)`, not with the ORM: audit, webhooks, events and access rules come with it.
+- To run code around writes, use hooks, not a new route: `hooks = Hooks()`, `@hooks.before("create", Product)` on `def f(change)` (change `change.data`, or raise `FlashAPIError`), `@hooks.after(...)`, then `hooks=hooks`.
 - For AI agents: `mcp=MCP(secret=...)` serves `POST /api/mcp`. Deletes wait for a person.
 
 ## Docs
@@ -33,7 +34,7 @@ Facts that are easy to get wrong:
 - [Integration](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/integration.md): new and existing projects, all options
 - [Features](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/features.md): routes, filters, bulk, export, audit, webhooks, WebSocket, cache, idempotency
 - [Authentication](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/authentication.md): AuthBackend, access, tenants and owners
-- [Custom logic](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/custom-logic.md): your own routes with the rules of a model, FlashOperations
+- [Custom logic](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/custom-logic.md): hooks, your own routes with the rules of a model, FlashOperations
 - [AI agents](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/mcp.md): MCP server, dry run, approvals
 - [Errors](https://raw.githubusercontent.com/HackermanMe/flashapi/main/docs/errors.md): every code
 

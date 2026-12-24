@@ -59,7 +59,7 @@ curl -F file=@products.csv "https://example.com/api/products/import?dryRun=true"
 | 413 | More rows than `import_max_rows` (`TOO_MANY_ROWS`), or a file over 10 MiB (`FILE_TOO_LARGE`) |
 | 422 | `mode=all` and at least one row in error: nothing was written |
 
-Cell codes: `INVALID_NUMBER`, `INVALID_BOOLEAN`, `INVALID_DATE`, `INVALID_TIME`, `INVALID_DATE_TIME`, `INVALID_VALUE`, `VALIDATION_FAILED`, `DUPLICATE_VALUE`, `INTERNAL_ERROR`.
+Cell codes: `INVALID_NUMBER`, `INVALID_BOOLEAN`, `INVALID_DATE`, `INVALID_TIME`, `INVALID_DATE_TIME`, `INVALID_VALUE`, `VALIDATION_FAILED`, `DUPLICATE_VALUE`, `REFERENCE_CONFLICT`, `INTERNAL_ERROR`.
 
 ## What a dry run and `mode=all` do
 

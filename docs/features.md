@@ -390,6 +390,19 @@ Response (201):
 }
 ```
 
+`PUT /api/products/bulk` takes records with their `id`, `DELETE /api/products/bulk` a list of ids. Each item is written alone: a refused one does not stop the others, and `errors` says which ones and why. `index` is the position in what was sent:
+
+```json
+{
+  "data": [{"id": 1, "name": "A", "price": 10}],
+  "meta": {"total": 2, "succeeded": 1, "failed": 1},
+  "errors": [
+    {"index": 1, "code": "DUPLICATE_VALUE", "message": "This value already exists",
+     "details": [{"field": "name", "message": "This value already exists"}]}
+  ]
+}
+```
+
 ---
 
 ## Export

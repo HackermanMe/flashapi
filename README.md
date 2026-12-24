@@ -41,7 +41,7 @@ Part of the **FlashAPI Ecosystem** - ensuring SDK client compatibility across al
 | **[Relations](docs/relations.md)** | Nested routes, expand, how relations are detected |
 | **[Customization](docs/customization.md)** | Base path, Model wrapper, response format, feature toggles |
 | **[Authentication](docs/authentication.md)** | AuthBackend interface, access control, multi-tenancy, scope, full examples |
-| **[Custom Logic](docs/custom-logic.md)** | How FlashAPI coexists with your business logic |
+| **[Custom Logic](docs/custom-logic.md)** | Hooks around every write, your own routes, writing from your own code |
 | **[Framework Notes](docs/framework-notes.md)** | Django, FastAPI, Flask specifics |
 | **[Full Examples](docs/examples.md)** | E-commerce, school, restaurant, blog, SaaS, minimal todo |
 

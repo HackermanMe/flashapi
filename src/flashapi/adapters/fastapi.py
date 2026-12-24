@@ -11,7 +11,9 @@ from pydantic import BaseModel, create_model
 
 from flashapi.core import importing
 from flashapi.core.access import MAX_BULK_ITEMS, Access, same_origin
+from flashapi.core.bulk import bulk
 from flashapi.core.describe import describe as describe_for
+from flashapi.core.hooks import Hooks
 from flashapi.core.listing import answer
 from flashapi.core.operations import FlashAPIError, FlashOperations
 from flashapi.core.problem import MEDIA_TYPE, problem
@@ -117,6 +119,7 @@ class FlashAPI:
         strict_filters: bool = True,
         mcp: bool | MCP = False,
         describe: bool = True,
+        hooks: Hooks | None = None,
     ) -> None:
         self._app = FastAPI(
             title="FlashAPI",
@@ -197,6 +200,7 @@ class FlashAPI:
         self._add_error_handlers()
         self._add_dashboard_routes()
         self._add_websocket_route()
+        self._operations.use(hooks)
         if mcp:
             self._add_mcp_routes(McpServer(mcp, self._access, self._operations))
         if describe and "describe" not in self._access.schemas:
@@ -773,23 +777,9 @@ class FlashAPI:
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many(request)
 
-            def work():
-                succeeded = 0
-                failed = 0
-                results = []
-                for item_data in body:
-                    try:
-                        item = self._operations.create(model_schema.name, item_data, user=user)
-                        results.append(filter_response(item, model_schema))
-                        succeeded += 1
-                    except Exception:
-                        failed += 1
-                return {
-                    "data": results,
-                    "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
-                }
-
-            return await run_in_threadpool(work)
+            return await run_in_threadpool(
+                lambda: bulk(self._operations, model_schema, "create", body, user),
+            )
 
     def _add_bulk_update_route(self, table, formatter, storage, tag, model_schema, lookup_field) -> None:
         bp = self._base_path
@@ -810,28 +800,9 @@ class FlashAPI:
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many(request)
 
-            def work():
-                succeeded = 0
-                failed = 0
-                results = []
-                for item_data in body:
-                    try:
-                        item_id = item_data.get(lf)
-                        if item_id is None:
-                            failed += 1
-                            continue
-                        data = {k: v for k, v in item_data.items() if k != lf}
-                        item = self._operations.update(model_schema.name, _parse_lookup_id(str(item_id), lf), data, user=user)
-                        results.append(filter_response(item, model_schema))
-                        succeeded += 1
-                    except Exception:
-                        failed += 1
-                return {
-                    "data": results,
-                    "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
-                }
-
-            return await run_in_threadpool(work)
+            return await run_in_threadpool(
+                lambda: bulk(self._operations, model_schema, "update", body, user, parse=lambda key: _parse_lookup_id(str(key), lf)),
+            )
 
     def _add_bulk_delete_route(self, table, storage, tag, model_schema, lookup_field) -> None:
         bp = self._base_path
@@ -852,21 +823,9 @@ class FlashAPI:
             if len(body) > MAX_BULK_ITEMS:
                 return _too_many(request)
 
-            def work():
-                succeeded = 0
-                failed = 0
-                for item_id in body:
-                    try:
-                        self._operations.delete(model_schema.name, _parse_lookup_id(str(item_id), lf), user=user)
-                        succeeded += 1
-                    except Exception:
-                        failed += 1
-                return {
-                    "data": [],
-                    "meta": {"total": len(body), "succeeded": succeeded, "failed": failed},
-                }
-
-            return await run_in_threadpool(work)
+            return await run_in_threadpool(
+                lambda: bulk(self._operations, model_schema, "delete", body, user, parse=lambda key: _parse_lookup_id(str(key), lf)),
+            )
 
     def _add_restore_route(self, table, storage, tag, lookup_field="id", model_schema=None) -> None:
         bp = self._base_path

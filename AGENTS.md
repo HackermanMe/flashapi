@@ -19,6 +19,7 @@ Python 3.10 is supported: no newer syntax or standard library.
 | `src/flashapi/adapters/` | One file per framework: routes only. No rule lives here |
 | `core/access.py` | Who may do what: access, tenant, owner. Every route asks it |
 | `core/operations.py` | Writes and reads with all their effects. Routes, imports, agents and user code go through it |
+| `core/hooks.py`, `core/bulk.py` | The code of the application around writes, and the bulk routes |
 | `core/listing.py` | Filters, search, sort, pages |
 | `storage/` | SQLite (Pydantic, dataclass), SQLAlchemy, Django ORM. `query()` answers in SQL or returns `None` |
 | `features/mcp.py` | The MCP server |

@@ -10,6 +10,7 @@ limits of a request body (read-only fields are ignored); what only the applicati
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from typing import Any
@@ -17,8 +18,9 @@ from typing import Any
 from flashapi.core.access import Access
 from flashapi.core.constraints import broken
 from flashapi.core.effects import record_write
+from flashapi.core.hooks import BoundHooks, Change, Hooks
 from flashapi.core.listing import build_query, fetch
-from flashapi.core.problem import FlashAPIError
+from flashapi.core.problem import FlashAPIError, conflict
 from flashapi.core.response import create_list_response
 from flashapi.core.schema import FlashAPIConfigError
 from flashapi.core.visibility import filter_input, filter_response, missing_fields
@@ -51,9 +53,15 @@ class FlashOperations:
         self._access, self._audit, self._webhook, self._metrics = access, audit, webhook, metrics
         self._broadcast = broadcast or self._broadcast_now
         self._schemas: dict[Any, Any] = {}
+        self._hooks = BoundHooks()
 
     def register(self, schema, model_class: type) -> None:
         self._schemas.update({model_class: schema, schema.plural: schema, schema.name: schema})
+
+    def use(self, hooks: Hooks | None) -> None:
+        """Once every model is registered: a hook for an unknown one is refused."""
+        if hooks is not None:
+            self._hooks = hooks.bind(self._schemas.get)
 
     @property
     def audited(self) -> bool:
@@ -91,13 +99,14 @@ class FlashOperations:
     def create(self, entity, data: dict, *, user=None, set: dict | None = None) -> dict:
         schema, data = self._prepare(entity, data, user, set)
         self._audit_ready(schema)
-        item = self._access.storages[schema.plural].create(schema.plural, data)
+        with self._storing(schema):
+            item = self._access.storages[schema.plural].create(schema.plural, data)
         self._done("CREATE", schema, item, user)
         return Record(item, schema)
 
     def check_create(self, entity, data: dict, *, user=None, set: dict | None = None) -> None:
         """Everything create() checks, without writing: the same refusals, nothing stored."""
-        self._prepare(entity, data, user, set)
+        self._prepare(entity, data, user, set, dry_run=True)
 
     def discard(self, entity, record: dict) -> None:
         """Take back a record this instance just created: no audit, no webhook, no event."""
@@ -110,7 +119,8 @@ class FlashOperations:
         schema, old, data = self._prepare_update(entity, id, data, user, set)
         self._audit_ready(schema)
         storage = self._access.storages[schema.plural]
-        item = storage.update(schema.plural, id, data, lookup_field=schema.lookup_field) if data else old
+        with self._storing(schema):
+            item = storage.update(schema.plural, id, data, lookup_field=schema.lookup_field) if data else old
         if item is None:
             raise _not_found(schema)
         self._done("UPDATE", schema, item, user, old=old)
@@ -118,16 +128,19 @@ class FlashOperations:
 
     def check_update(self, entity, id, data: dict, *, user=None, set: dict | None = None) -> dict:
         """Everything update() checks, without writing. Returns the values that would be written."""
-        return self._prepare_update(entity, id, data, user, set)[2]
+        return self._prepare_update(entity, id, data, user, set, dry_run=True)[2]
 
     def delete(self, entity, id, *, user=None) -> None:
         schema, role = self._resolve(entity, user)
         existing = self._access.readable(user, role, schema, id, schema.lookup_field)
+        if existing is None:
+            raise _not_found(schema)
+        self._hooks.before(Change("delete", schema.name, user, record=dict(existing)))
         self._audit_ready(schema)
         storage = self._access.storages[schema.plural]
-        if existing is None or not storage.delete(
-            schema.plural, id, soft=schema.soft_delete, lookup_field=schema.lookup_field,
-        ):
+        with self._storing(schema):
+            deleted = storage.delete(schema.plural, id, soft=schema.soft_delete, lookup_field=schema.lookup_field)
+        if not deleted:
             raise _not_found(schema)
         self._done("DELETE", schema, existing, user)
 
@@ -241,21 +254,34 @@ class FlashOperations:
             return {}
         return {name if any(f.name == name for f in schema.fields) else f"{name}_id": owner}
 
-    def _prepare(self, entity, data: dict, user, set: dict | None):
+    @contextmanager
+    def _storing(self, schema):
+        """A refusal of the database is the fault of the data, not of the server."""
+        try:
+            yield
+        except Exception as e:
+            refused = conflict(e, {f.name for f in schema.fields if not f.hidden})
+            if refused is None:
+                raise
+            raise refused from e
+
+    def _prepare(self, entity, data: dict, user, set: dict | None, *, dry_run: bool = False):
         schema, role = self._resolve(entity, user)
         scope = self._access.scope(user, role, schema)
         if scope is None:
             raise FlashAPIError("ACCESS_DENIED", "Forbidden")
         data = {**filter_input(data, schema), **scope, **self._current_user(schema, user), **(set or {})}
+        data = self._hooks.before(Change("create", schema.name, user, data, dry_run=dry_run))
         self._check(user, role, schema, data, creating=True)
         return schema, data
 
-    def _prepare_update(self, entity, id, data: dict, user, set: dict | None):
+    def _prepare_update(self, entity, id, data: dict, user, set: dict | None, *, dry_run: bool = False):
         schema, role = self._resolve(entity, user)
         old = self._access.readable(user, role, schema, id, schema.lookup_field)
         if old is None:
             raise _not_found(schema)
         data = {**self._access.writable_on_update(user, role, schema, filter_input(data, schema)), **(set or {})}
+        data = self._hooks.before(Change("update", schema.name, user, data, record=dict(old), dry_run=dry_run))
         self._check(user, role, schema, data)
         return schema, old, data
 
@@ -287,6 +313,7 @@ class FlashOperations:
             audit=self._audit, webhook=self._webhook, metrics=self._metrics,
         )
         self._broadcast(schema, action, record)
+        self._hooks.after(Change(action.lower(), schema.name, user, record=dict(record), old=dict(old) if old else None))
 
     def _broadcast_now(self, schema, action: str, record: dict) -> None:
         from flashapi.features.websocket import EVENT_MAP, broadcast_event

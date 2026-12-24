@@ -29,16 +29,18 @@ Every error FlashAPI sends is a problem document ([RFC 9457](https://www.rfc-edi
 
 | Status | Codes |
 |--------|-------|
-| 400 | `INVALID_REQUEST`, `MALFORMED_BODY`, `VALIDATION_FAILED`, `INVALID_PARAMETER`, `UNKNOWN_REFERENCE`, `LIST_EXPECTED`, `UNKNOWN_FILTER`, `UNSUPPORTED_SORT`, `INVALID_NUMBER`, `INVALID_DATE`, `INVALID_TIME`, `INVALID_DATE_TIME`, `INVALID_VALUE`, `FORMAT_UNAVAILABLE`, `FEATURE_DISABLED`, `APPROVAL_INVALID` |
+| 400 | `INVALID_REQUEST`, `MALFORMED_BODY`, `VALIDATION_FAILED`, `INVALID_PARAMETER`, `UNKNOWN_REFERENCE`, `LIST_EXPECTED`, `UNKNOWN_FILTER`, `UNSUPPORTED_SORT`, `INVALID_NUMBER`, `INVALID_DATE`, `INVALID_TIME`, `INVALID_DATE_TIME`, `INVALID_VALUE`, `FORMAT_UNAVAILABLE`, `FEATURE_DISABLED`, `APPROVAL_INVALID`, `IDENTIFIER_REQUIRED` |
 | 401 | `AUTHENTICATION_REQUIRED` |
 | 403 | `ACCESS_DENIED` |
 | 404 | `NOT_FOUND` |
 | 405 | `OPERATION_NOT_ALLOWED` |
-| 409 | `IDEMPOTENCY_IN_PROGRESS`, `CONCURRENT_UPDATE` |
+| 409 | `DUPLICATE_VALUE`, `REFERENCE_CONFLICT`, `DATA_CONFLICT`, `IDEMPOTENCY_IN_PROGRESS`, `CONCURRENT_UPDATE` |
 | 413 | `TOO_MANY_ITEMS`, `BODY_TOO_LARGE` |
 | 422 | `IDEMPOTENCY_CONFLICT` |
 | 429 | `RATE_LIMITED` |
 | 500 | `INTERNAL_ERROR` |
+
+`DUPLICATE_VALUE` is a value that must be unique and is taken, with the field in `details` when the database says it. `REFERENCE_CONFLICT` is a record that others still use, or one that points at nothing. `DATA_CONFLICT` is any other refusal of the database: the reason is in the server log.
 
 A record of another tenant is reported as `NOT_FOUND`, never `ACCESS_DENIED`.
 
@@ -46,6 +48,8 @@ A record of another tenant is reported as `NOT_FOUND`, never `ACCESS_DENIED`.
 
 - Content type is `application/problem+json`.
 - A request that fails validation is a `400` with `VALIDATION_FAILED` and `details` (FastAPI sent its own `422` before). Flask and Django now check required fields too, instead of failing in the database.
+- What the database refuses is a `409`: a duplicate, or the deletion of a record still in use, was a `500`.
+- Bulk answers have `errors`, one per refused item. They only had a count.
 - More than 1000 items in a bulk request is a `413` (it was a `400`).
 - On FastAPI and Flask, unknown routes, wrong methods and crashes under the API path are problems too. Your own routes keep the framework's errors. On Django, unknown routes are answered by your project.
 
