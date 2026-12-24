@@ -140,7 +140,7 @@ def test_history_stays_in_the_tenant(api):
 
 def test_history_shows_no_hidden_field(api):
     api("put", "/api/schools/1", A, {"password": "n3w", "name": "New"})
-    changes = api("get", "/api/schools/1/history", A).body["data"][-1]["changes"]
+    changes = api("get", "/api/schools/1/history", A).body["data"][0]["changes"]
     assert "name" in changes and "password" not in changes
 
 

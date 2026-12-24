@@ -409,7 +409,7 @@ Si la dépendance n'est pas installée, FlashAPI retourne une **400** avec le me
 
 Every create, update, and delete is logged in the table `flash_audit_log` of your own database (the
 SQLite file with Pydantic models and dataclasses, your engine with SQLAlchemy, your default database with
-Django). FlashAPI creates the table at the first use. View the history of any entity:
+Django). FlashAPI creates the table at the first use. View the history of any entity, the latest change first:
 
 ```
 GET /api/products/1/history
@@ -420,15 +420,6 @@ Response:
 {
   "data": [
     {
-      "action": "CREATE",
-      "entityType": "Product",
-      "entityId": "1",
-      "timestamp": "2026-07-21T10:00:00+00:00",
-      "performedBy": "ann",
-      "via": "",
-      "changes": null
-    },
-    {
       "action": "UPDATE",
       "entityType": "Product",
       "entityId": "1",
@@ -436,6 +427,15 @@ Response:
       "performedBy": "ann",
       "via": "mcp: my-agent/1.0",
       "changes": {"price": {"from": 999.99, "to": 899.99}}
+    },
+    {
+      "action": "CREATE",
+      "entityType": "Product",
+      "entityId": "1",
+      "timestamp": "2026-07-21T10:00:00+00:00",
+      "performedBy": "ann",
+      "via": "",
+      "changes": null
     }
   ]
 }

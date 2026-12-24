@@ -35,7 +35,7 @@ class TestAuditTrail:
         resp = client.get("/api/notes/1/history")
         history = resp.json()["data"]
         assert len(history) == 2
-        update_entry = history[1]
+        update_entry = history[0]  # the latest first
         assert update_entry["action"] == "UPDATE"
         assert update_entry["changes"]["title"]["from"] == "Original"
         assert update_entry["changes"]["title"]["to"] == "Updated"
@@ -46,7 +46,7 @@ class TestAuditTrail:
         resp = client.get("/api/notes/1/history")
         history = resp.json()["data"]
         assert len(history) == 2
-        assert history[1]["action"] == "DELETE"
+        assert history[0]["action"] == "DELETE"
 
     def test_history_empty_for_unknown(self, client):
         resp = client.get("/api/notes/999/history")

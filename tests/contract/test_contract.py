@@ -72,7 +72,7 @@ def _fastapi():
 
     def send(method, url, body=None):
         r = client.request(method, url, content=body, headers={"Content-Type": "application/json"})
-        return r.status_code, r.json()
+        return r.status_code, r.json() if r.content else None
     yield send
 
 
@@ -84,7 +84,7 @@ def _flask():
 
     def send(method, url, body=None):
         r = app.test_client().open(url, method=method, data=body, headers={"Content-Type": "application/json"})
-        return r.status_code, r.get_json(force=True)
+        return r.status_code, r.get_json(force=True) if r.data else None
     yield send
 
 
@@ -101,7 +101,7 @@ def _django():
             address += "/"
         r = Client(raise_request_exception=False).generic(
             method, address + ("?" + query if query else ""), body or "", content_type="application/json")
-        return r.status_code, json.loads(r.content)
+        return r.status_code, json.loads(r.content) if r.content else None
     with override_settings(ROOT_URLCONF=__name__):
         yield send
     clear_url_caches()
@@ -157,6 +157,14 @@ def test_tools(server, case):
     result = _rpc(server, "tools/call", {"name": case["name"], "arguments": arguments})
     assert result["isError"] == case["isError"], result
     assert {k: result["structuredContent"].get(k) for k in case["answer"]} == case["answer"]
+
+
+def test_history_starts_with_the_latest(server):
+    created = server("POST", "/api/gadgets", json.dumps({"name": "Stool"}))[1]["data"]["id"]
+    server("PUT", f"/api/gadgets/{created}", json.dumps({"stock": 1}))
+    status, answer = server("GET", f"/api/gadgets/{created}/history")
+    server("DELETE", f"/api/gadgets/{created}")
+    assert (status, [e["action"] for e in answer["data"]]) == (200, CASES["historyAfterAnUpdate"])
 
 
 def test_names_of_the_tools(server):

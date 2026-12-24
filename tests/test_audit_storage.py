@@ -68,7 +68,7 @@ def test_sqlalchemy_history_survives_a_restart(engine, build):
     call("DELETE", "/api/memos/1")
     response = build(engine)("GET", "/api/memos/1/history")
     entries = (response.json_body if hasattr(response, "json_body") else response.json())["data"]
-    assert [e["action"] for e in entries] == ["CREATE", "UPDATE", "DELETE"]
+    assert [e["action"] for e in entries] == ["DELETE", "UPDATE", "CREATE"]
     assert entries[1]["changes"] == {"text": {"from": "a", "to": "b"}}
 
 

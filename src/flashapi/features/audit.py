@@ -108,7 +108,7 @@ class AuditLog(Audit):
     def _select(self, entity_type: str, entity_id: str):
         with self._lock:
             return self._conn.execute(
-                f"SELECT * FROM {TABLE} WHERE entity_type = ? AND entity_id = ? ORDER BY id", (entity_type, entity_id),
+                f"SELECT * FROM {TABLE} WHERE entity_type = ? AND entity_id = ? ORDER BY id DESC", (entity_type, entity_id),
             ).fetchall()
 
 
@@ -149,7 +149,7 @@ class SQLAlchemyAuditLog(Audit):
         entry = self._table.c
         found = select(self._table).where(entry.entity_type == entity_type, entry.entity_id == entity_id)
         with self._engine.connect() as connection:
-            return connection.execute(found.order_by(entry.id)).mappings().all()
+            return connection.execute(found.order_by(entry.id.desc())).mappings().all()
 
 
 class DjangoAuditLog(Audit):
@@ -180,7 +180,7 @@ class DjangoAuditLog(Audit):
         self._model.objects.create(**row)
 
     def _select(self, entity_type: str, entity_id: str):
-        return self._model.objects.filter(entity_type=entity_type, entity_id=entity_id).order_by("pk").values()
+        return self._model.objects.filter(entity_type=entity_type, entity_id=entity_id).order_by("-pk").values()
 
 
 def _django_model():

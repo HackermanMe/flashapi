@@ -26,6 +26,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[all,dev]"
 
+      - name: The contract is the one of the Java server
+        run: |
+          curl -sf https://raw.githubusercontent.com/HackermanMe/spring-flashapi/main/src/test/resources/contract/cases.json -o /tmp/cases.json \
+            && diff --strip-trailing-cr /tmp/cases.json tests/contract/cases.json \
+            || echo "::warning::tests/contract/cases.json is not the one of spring-flashapi"
+
       - name: Lint with ruff
         run: ruff check src/
 
