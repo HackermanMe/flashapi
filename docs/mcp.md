@@ -62,7 +62,7 @@ When an agent calls `delete_product`, nothing is deleted. It receives a preview 
 {"status": "approval_required", "approval_url": "https://shop.example/api/mcp/approvals?token=...", "expires_at": 1767000000, "preview": {}}
 ```
 
-The page shows what is asked and has an Approve button. It works as it is when your users sign in with cookies. When they sign in with a token, approve from your own screen: `GET /api/mcp/approvals?token=...` describes the request in JSON, `POST /api/mcp/approvals` with `{"token": "..."}` runs it (in JavaScript: `flash.approvals.get(token)` and `flash.approvals.approve(token)`).
+The page shows what is asked and has an Approve button. It works as it is when your users sign in with cookies. When they sign in with a token, approve from your own screen, and give its address in `approval_url`: `FlashApproval` of `@flashapi/client` is that screen for React and Vue. To write it yourself, `GET /api/mcp/approvals?token=...` describes the request in JSON, `POST /api/mcp/approvals` with `{"token": "..."}` runs it (in JavaScript: `flash.approvals.get(token)` and `flash.approvals.approve(token)`).
 
 - By default, only the user the agent works for can approve, with their own rights at that moment.
 - The approval is for the record as it was shown: if it has changed since, the answer is a 409 and the agent has to ask again.
@@ -75,6 +75,7 @@ The page shows what is asked and has an Approve button. It works as it is when y
 | `ttl` | `900` | Seconds to approve |
 | `can_approve` | the same user | `can_approve(user, requested_by) -> bool`, for a second pair of eyes: `lambda user, by: user.is_manager and user.email != by` |
 | `public_url` | from the request | `"https://shop.example/api"`, when a proxy hides the real address |
+| `approval_url` | the page of the server | `"https://shop.example/approve"`, your own page: the agent gives its address, with `?token=...` |
 
 **The limit to know:** the approval protects against an agent that only has the tools. An agent that can also send HTTP requests of its own with the user's credentials (it runs commands on their computer, for example) could approve by itself. For those, give the agent its own account with fewer rights, or use `can_approve`.
 

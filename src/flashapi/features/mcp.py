@@ -64,6 +64,8 @@ class MCP:
     can_approve: can_approve(user, requested_by) -> bool, to choose who confirms. By default the user
                  the agent works for.
     public_url:  the address of the API as people reach it ("https://shop.example/api"), behind a proxy.
+    approval_url: the page of your own application that shows what is asked ("https://shop.example/approve"),
+                 for users who sign in with a token. By default, a page of this server.
     """
 
     secret: str | None = None
@@ -71,6 +73,7 @@ class MCP:
     ttl: int = 900
     can_approve: Callable[[Any, str], bool] | None = None
     public_url: str | None = None
+    approval_url: str | None = None
     name: str = "FlashAPI"
 
     def __post_init__(self) -> None:
@@ -282,10 +285,11 @@ class McpServer:
         if len(token) > MAX_TOKEN:
             raise FlashAPIError("BODY_TOO_LARGE", "Too large to be approved at once: change fewer fields")
         base = f"{self._options.public_url.rstrip('/')}/mcp" if self._options.public_url else url.rstrip("/")
+        page = self._options.approval_url or f"{base}/approvals"
         return {
             "status": "approval_required",
             "message": "Nothing was changed. A person must open approval_url and confirm.",
-            "approval_url": f"{base}/approvals?token={token}", "expires_at": expires, "preview": preview,
+            "approval_url": f"{page}{'&' if '?' in page else '?'}token={token}", "expires_at": expires, "preview": preview,
         }
 
     def _name_of(self, user) -> str:

@@ -288,6 +288,19 @@ def test_an_approval_expires(build):
     assert http.send("POST", "/api/mcp/approvals", json.dumps({"token": token}), BOSS)[1]["code"] == "APPROVAL_INVALID"
 
 
+@pytest.mark.parametrize(("page", "address"), [
+    ("https://shop.example/approve", "https://shop.example/approve?token="),
+    ("https://shop.example/?page=approve", "https://shop.example/?page=approve&token="),
+])
+def test_the_approval_may_be_shown_by_the_application(build, page, address):
+    http = build(MCP(secret=SECRET, approval_url=page))
+    http.call("create_parcel", data={"label": "a"})
+    url = http.call("delete_parcel", id=1)[1]["approval_url"]
+    assert url.startswith(address)
+    token = parse_qs(urlsplit(url).query)["token"][0]
+    assert http.send("POST", "/api/mcp/approvals", json.dumps({"token": token}), BOSS)[0] == 200
+
+
 def test_you_choose_who_approves(build):
     http = build(MCP(secret=SECRET, can_approve=lambda user, requested_by: user != requested_by))
     http.call("create_parcel", data={"label": "a"})
