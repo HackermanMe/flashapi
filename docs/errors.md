@@ -44,12 +44,15 @@ Every error FlashAPI sends is a problem document ([RFC 9457](https://www.rfc-edi
 
 A record of another tenant is reported as `NOT_FOUND`, never `ACCESS_DENIED`.
 
+## What changed in 0.7
+
+- What the database refuses is a `409`: a duplicate, or the deletion of a record still in use, was a `500`.
+- Bulk answers have `errors`, one per refused item. They only had a count.
+
 ## What changed in 0.6
 
 - Content type is `application/problem+json`.
 - A request that fails validation is a `400` with `VALIDATION_FAILED` and `details` (FastAPI sent its own `422` before). Flask and Django now check required fields too, instead of failing in the database.
-- What the database refuses is a `409`: a duplicate, or the deletion of a record still in use, was a `500`.
-- Bulk answers have `errors`, one per refused item. They only had a count.
 - More than 1000 items in a bulk request is a `413` (it was a `400`).
 - On FastAPI and Flask, unknown routes, wrong methods and crashes under the API path are problems too. Your own routes keep the framework's errors. On Django, unknown routes are answered by your project.
 
