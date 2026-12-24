@@ -5,6 +5,7 @@ from math import isfinite
 from typing import Any, NamedTuple
 from uuid import UUID
 
+from flashapi.core.problem import FlashAPIError
 from flashapi.core.schema import FieldType
 
 RESERVED_PARAMS = {"page", "size", "sort", "search", "deleted", "expand", "format", "fields"}
@@ -12,6 +13,18 @@ RESERVED_PARAMS = {"page", "size", "sort", "search", "deleted", "expand", "forma
 OPERATORS = frozenset({
     "eq", "neq", "gt", "gte", "lt", "lte",
     "contains", "startswith", "endswith", "isnull", "in",
+})
+
+
+# the code of a value that cannot be read as the type of its field, INVALID_VALUE for the others
+UNREADABLE = {
+    FieldType.INTEGER: "INVALID_NUMBER", FieldType.FLOAT: "INVALID_NUMBER", FieldType.BOOLEAN: "INVALID_BOOLEAN",
+    FieldType.DATE: "INVALID_DATE", FieldType.TIME: "INVALID_TIME", FieldType.DATETIME: "INVALID_DATE_TIME",
+}
+
+_COMPARISONS = frozenset({"eq", "neq", "gt", "gte", "lt", "lte", "in"})
+_READABLE = frozenset({
+    FieldType.INTEGER, FieldType.FLOAT, FieldType.DATE, FieldType.TIME, FieldType.DATETIME, FieldType.UUID,
 })
 
 
@@ -78,6 +91,19 @@ def parse_filters(params: dict[str, str], valid_fields: set[str]) -> tuple[list[
         else:
             unknown.append(key)
     return filters, unknown
+
+
+def check_values(filters: list[Filter], kinds: dict[str, FieldType]) -> None:
+    """Raises FlashAPIError for a value the field can never hold: `price.gt=abc` is a mistake, not an empty list."""
+    for f in filters:
+        kind = kinds.get(f.field)
+        if f.op not in _COMPARISONS or kind not in _READABLE:
+            continue
+        for value in f.value.split(",") if f.op == "in" else [f.value]:
+            try:
+                typed(kind, value.strip() if f.op == "in" else value)
+            except Untranslatable:
+                raise FlashAPIError(UNREADABLE.get(kind, "INVALID_VALUE"), f"Cannot read '{value}' for {f.field}") from None
 
 
 def keep(item: dict[str, Any], filters: list[Filter]) -> bool:

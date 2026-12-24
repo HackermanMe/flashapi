@@ -203,13 +203,16 @@ GET /api/orders?status.in=pending,paid&note.isnull=true
 
 Several filters are combined with AND. An empty field only matches `isnull=true`.
 
-Filters, search, sort and pages are done by the database. When a value does not fit the type of the
-field (`price=abc`), the records are read and compared in Python: same rules, slower.
+Filters, search, sort and pages are done by the database. When it cannot apply them with the same
+meaning (`contains` on a number, for example), the records are read and compared in Python: same rules,
+slower.
 
 **A name that does not exist is refused.** `?pric.gte=100` answers 400 `UNKNOWN_FILTER` and lists the
-fields available, instead of returning every product. If your requests carry other parameters (a token
+fields available, instead of returning every product. A value the field can never hold (`price=abc`) is
+refused too, with `INVALID_NUMBER`, `INVALID_DATE`, `INVALID_TIME`, `INVALID_DATE_TIME` or `INVALID_VALUE`. If your requests carry other parameters (a token
 your auth backend reads, for example), turn it off with `strict_filters=False` in `FlashAPI(...)`,
-`register_models(...)` or `generate_urls(...)`: unknown names are then ignored.
+`register_models(...)` or `generate_urls(...)`: unknown names are then ignored and such a value
+matches nothing.
 
 ---
 

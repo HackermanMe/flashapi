@@ -13,14 +13,11 @@ from typing import Any
 from flashapi.core.operations import FlashAPIError
 from flashapi.core.schema import FieldType, ModelSchema
 from flashapi.core.visibility import writable_fields
+from flashapi.features.filtering import UNREADABLE
 
 MODES = ("all", "partial")
 MAX_BYTES = 10 * 1024 * 1024
 _TRUE, _FALSE = {"true", "1"}, {"false", "0"}
-_BAD = {
-    FieldType.INTEGER: "INVALID_NUMBER", FieldType.FLOAT: "INVALID_NUMBER", FieldType.BOOLEAN: "INVALID_BOOLEAN",
-    FieldType.DATE: "INVALID_DATE", FieldType.TIME: "INVALID_TIME", FieldType.DATETIME: "INVALID_DATE_TIME",
-}
 
 
 class ImportRefused(Exception):
@@ -110,7 +107,7 @@ def _cell(field, cell: Any) -> Any:
         return None
     kind = field.type
     text = cell.strip() if isinstance(cell, str) else cell
-    bad = _BAD.get(kind, "INVALID_VALUE")
+    bad = UNREADABLE.get(kind, "INVALID_VALUE")
     try:
         value = _convert(kind, text, cell, bad)
     except (ValueError, TypeError) as e:

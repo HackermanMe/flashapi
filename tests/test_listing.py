@@ -138,6 +138,7 @@ def _ids(answer):
 @pytest.mark.parametrize("params", FILTERS, ids=str)
 def test_sql_answers_like_python(fruits, params, monkeypatch):
     schema, storage = fruits
+    monkeypatch.setattr(schema, "strict_filters", False)  # values that cannot be read must not differ either
     for sort, (page, size), scope in itertools.product(SORTS, [(0, None), (0, 2), (1, 2), (9, 2)], [{}, {"team": "red"}]):
         query = listing.build_query(schema, {**params, "sort": sort}, scope=scope, page=page, size=size)
         with_sql = _ids(listing.fetch(storage, schema, query))
@@ -182,6 +183,21 @@ def test_a_typo_is_refused(params, code):
     assert (refused.value.code, refused.value.status) == (code, 400)
     schema.strict_filters = False
     assert listing.build_query(schema, params).filters == []
+
+
+@pytest.mark.parametrize("params, code", [
+    ({"qty": "abc"}, "INVALID_NUMBER"), ({"qty.in": "1,x"}, "INVALID_NUMBER"), ({"price.gt": "nan"}, "INVALID_NUMBER"),
+    ({"day.gt": "2024"}, "INVALID_DATE"),
+])
+def test_a_value_the_field_cannot_hold_is_refused(params, code):
+    with pytest.raises(FlashAPIError) as refused:
+        listing.build_query(inspect_model(Fruit), params)
+    assert (refused.value.code, refused.value.status) == (code, 400)
+
+
+def test_text_operators_take_any_value():
+    params = {"qty.contains": "x", "day.startswith": "2024", "qty.isnull": "true", "name": "3"}
+    assert len(listing.build_query(inspect_model(Fruit), params).filters) == 4
 
 
 def test_routes_share_the_rules():

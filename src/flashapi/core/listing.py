@@ -14,7 +14,7 @@ from typing import Any
 from flashapi.core.access import queryable_fields
 from flashapi.core.problem import FlashAPIError
 from flashapi.core.schema import FieldType, ModelSchema
-from flashapi.features.filtering import Filter, keep, parse_filters
+from flashapi.features.filtering import Filter, check_values, keep, parse_filters
 from flashapi.features.search import apply_search
 from flashapi.features.sorting import apply_sorting, parse_sort
 
@@ -43,7 +43,8 @@ def available_fields(schema: ModelSchema) -> set[str]:
 
 def build_query(schema: ModelSchema, params: dict, *, scope: dict | None = None, only_deleted: bool = False,
                 page: int = 0, size: int | None = None) -> Query:
-    """The query of a request. Raises FlashAPIError for a filter or a sort that names no visible field."""
+    """The query of a request. Raises FlashAPIError for a filter or a sort that names no visible field,
+    or a value its field can never hold."""
     fields = available_fields(schema)
     filters, unknown = parse_filters(params, fields)
     sort = parse_sort(params.get("sort"))
@@ -54,6 +55,7 @@ def build_query(schema: ModelSchema, params: dict, *, scope: dict | None = None,
             raise FlashAPIError("UNKNOWN_FILTER", f"Unknown filter: {unknown[0]}. Available: {available}")
         if sort and sort[0] not in fields:
             raise FlashAPIError("UNSUPPORTED_SORT", f"Cannot sort on {sort[0]}. Available: {available}")
+        check_values(filters, {f.name: f.type for f in schema.fields})
     text = {f.name for f in schema.fields if f.type in (FieldType.STRING, FieldType.TEXT)}
     return Query(
         filters=filters, search=params.get("search") or None, search_fields=sorted(queryable_fields(schema) & text),
