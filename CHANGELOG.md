@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.1](https://github.com/HackermanMe/flashapi/compare/v0.7.0...v0.7.1) (2026-12-26)
+
+
+### Documentation
+
+* put the end of the features guide in English ([5af4390](https://github.com/HackermanMe/flashapi/commit/5af439060ef83e001260d4fc37c539f067dc8f38))
+* put the end of the features guide in English ([1e6a0fc](https://github.com/HackermanMe/flashapi/commit/1e6a0fc6677f832a5d43093f167cead26e88b67c))
+
 ## [0.7.0](https://github.com/HackermanMe/flashapi/compare/v0.6.0...v0.7.0) (2026-12-24)
 
 

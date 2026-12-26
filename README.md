@@ -51,7 +51,7 @@ Part of the **FlashAPI Ecosystem** - ensuring SDK client compatibility across al
 
 ```bash
 # x-release-please-start-version
-pip install python-flashapi==0.7.0
+pip install python-flashapi==0.7.1
 # x-release-please-end
 
 # With framework extras:
