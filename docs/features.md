@@ -907,32 +907,32 @@ class Bulletin(models.Model):
     date_generation = models.DateTimeField(auto_now_add=True)
 ```
 
-POST body attendu (seuls les champs writable) :
+POST body, only the writable fields:
 ```json
 {"eleve_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6", "trimestre_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "moyenne_generale": 14.5, "rang": 3, "appreciation": "Bon travail"}
 ```
 
-Champs exclus automatiquement de l'input :
-- `tracking_id` - a un `default=uuid.uuid4` (callable) ET est `primary_key=True`
-- `date_generation` - a `auto_now_add=True`
+Left out of the input by themselves:
+- `tracking_id` - has `default=uuid.uuid4` (a callable) and `primary_key=True`
+- `date_generation` - has `auto_now_add=True`
 
-**Règle Django :** un champ est exclu de l'input si au moins une de ces conditions est vraie :
-1. C'est un `AutoField` / `BigAutoField` (l'ID auto-incrémenté classique)
-2. Il a `primary_key=True` **et** un `default=callable` (comme un UUID)
-3. Il a `auto_now_add=True` (date de création)
-4. Il a `auto_now=True` (date de mise à jour)
-5. Il a un `default=callable` (ex: `default=uuid.uuid4`, `default=timezone.now`)
+**Rule for Django:** a field is left out of the input when at least one of these is true:
+1. It is an `AutoField` or a `BigAutoField` (the usual identifier)
+2. It has `primary_key=True` **and** a `default=callable` (a UUID, for example)
+3. It has `auto_now_add=True` (creation date)
+4. It has `auto_now=True` (update date)
+5. It has a `default=callable` (`default=uuid.uuid4`, `default=timezone.now`)
 
-**Important :** pour qu'un `UUIDField` soit exclu, il doit avoir `default=uuid.uuid4` (ou un autre callable). Un UUID sans default ne sera pas auto-généré - c'est à vous de le fournir.
+**Important:** a `UUIDField` is only left out with `default=uuid.uuid4` (or another callable). A UUID without a default is not generated: you have to send it.
 
 ```python
-# Auto-exclu (a un default callable + primary_key)
+# Left out (callable default and primary_key)
 tracking_id = models.UUIDField(default=uuid.uuid4, primary_key=True)
 
-# Auto-exclu (a un default callable, même sans être PK)
+# Left out (callable default, even without being the key)
 ref_code = models.UUIDField(default=uuid.uuid4, unique=True)
 
-# PAS exclu (pas de default callable: vous devez le fournir)
+# Not left out (no callable default: you have to send it)
 external_id = models.UUIDField(unique=True)
 ```
 
@@ -963,9 +963,9 @@ class Bulletin(models.Model):
     trimestre = models.ForeignKey(Trimestre, on_delete=models.CASCADE)
 ```
 
-Le champ `eleve_id` sera typé **uuid** (string, format uuid) dans Swagger, car la PK de `Eleve` est un `UUIDField`.
+In Swagger, `eleve_id` is a **uuid** (a string with the format uuid), because the key of `Eleve` is a `UUIDField`.
 
-OpenAPI schema généré :
+The OpenAPI schema:
 ```json
 {
   "eleve_id": {"type": "string", "format": "uuid"},
@@ -973,11 +973,11 @@ OpenAPI schema généré :
 }
 ```
 
-Si la PK cible est un `AutoField` / `BigAutoField` classique (entier auto-incrémenté), le FK sera typé **integer** comme attendu.
+When the key of the target is an `AutoField` or a `BigAutoField`, the foreign key is an **integer**.
 
 ### SQLAlchemy
 
-En SQLAlchemy, le type est directement lu depuis la colonne FK elle-même :
+With SQLAlchemy, the type is the one of the foreign key column:
 
 ```python
 from sqlalchemy.dialects.postgresql import UUID
@@ -991,11 +991,11 @@ class Bulletin(Base):
     eleve_id = Column(UUID(as_uuid=True), ForeignKey("eleves.tracking_id"))
 ```
 
-Le type `UUID` de la colonne `eleve_id` est détecté automatiquement - pas besoin de configuration supplémentaire.
+The `UUID` type of `eleve_id` is read from the column: there is nothing to configure.
 
-### Résumé
+### Summary
 
-| PK cible | Type FK dans Swagger |
+| Key of the target | Type of the foreign key in Swagger |
 |----------|---------------------|
 | `AutoField` / `BigAutoField` | `integer` |
 | `UUIDField` | `string` (format: uuid) |
